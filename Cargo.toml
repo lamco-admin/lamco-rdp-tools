@@ -1,6 +1,6 @@
 [package]
 name = "lamco-rdp-tools"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.94"
 publish = false
@@ -79,6 +79,7 @@ imageproc = { version = "0.25", default-features = false, features = ["rayon"] }
 # dependency tree: ironrdp-tls returns an x509-cert Certificate directly.
 x509-cert = "0.3"
 sha2 = "0.10"
+ironrdp-rdpdr = "0.9"
 
 [lints.rust]
 unsafe_code = "deny"

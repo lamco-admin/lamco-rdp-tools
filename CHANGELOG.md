@@ -7,6 +7,27 @@ both binaries (`rdpsee`, `rdpdo`) ship together.
 
 ## [Unreleased]
 
+## [1.5.0] (2026-12-09)
+
+### Added
+
+- macOS support on Apple Silicon, contributed by Octavio Schroeder
+  (@oschroeder8) in #1: The tools find OpenH264 where Homebrew installs it
+  (`/opt/homebrew/lib/libopenh264.dylib`, or `OPENH264_LIBRARY_PATH`), keep
+  their configuration under `~/.config/rdpdo/` as on Linux, and build in CI on
+  macOS. The binaries aren't signed, so a downloaded one needs its quarantine
+  flag removed before it runs. This release has no macOS archive. Build from
+  source as the README describes.
+
+### Fixed
+
+- `rdpdo` audio capture from a Windows desktop received no sound. A Windows host
+  sends nothing on the RDPSND channel unless the client also advertises the RDPDR
+  static channel (MS-RDPEA, product behavior note 1 on section 2.1), and rdpdo
+  didn't. It now joins RDPDR with no devices, so nothing is redirected. On a
+  Windows 11 client running mstsc against a Linux server, `audio-capture`
+  recorded the server's 1 kHz tone where it had received no wave packets.
+
 ## [1.4.0] (2026-11-21)
 
 ### Changed

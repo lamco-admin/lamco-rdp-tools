@@ -420,10 +420,20 @@ fn build_connector(
     let audio_state = audio_backend.state();
     let rdpsnd = ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(audio_backend));
 
+    // A Windows host sends nothing on RDPSND unless the client also advertises the RDPDR
+    // static channel (MS-RDPEA, product behavior note <1> on section 2.1), so audio capture
+    // from a Windows desktop got no wave packets at all. RDPDR is joined with no devices: it
+    // redirects nothing.
+    let rdpdr = ironrdp_rdpdr::Rdpdr::new(
+        Box::new(ironrdp_rdpdr::NoopRdpdrBackend),
+        "rdpdo".to_owned(),
+    );
+
     let connector = connector::ClientConnector::new(connector_config, client_addr)
         .with_static_channel(drdynvc)
         .with_static_channel(cliprdr)
-        .with_static_channel(rdpsnd);
+        .with_static_channel(rdpsnd)
+        .with_static_channel(rdpdr);
 
     (connector, clipboard_state, audio_state)
 }
@@ -558,7 +568,9 @@ pub(crate) async fn connect_headless(
 /// Default filename of the Cisco `OpenH264` shared library for this platform.
 #[cfg(windows)]
 const OPENH264_LIB_NAME: &str = "openh264.dll";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const OPENH264_LIB_NAME: &str = "libopenh264.dylib";
+#[cfg(not(any(windows, target_os = "macos")))]
 const OPENH264_LIB_NAME: &str = "libopenh264.so";
 
 /// System search paths for the Cisco `OpenH264` shared library, per platform.
@@ -570,11 +582,14 @@ const OPENH264_SEARCH_PATHS: &[&str] = &[
     "/usr/lib64/libopenh264.so",
     "/usr/lib/libopenh264.so",
 ];
+/// Homebrew on Apple Silicon installs under `/opt/homebrew`.
+#[cfg(target_os = "macos")]
+const OPENH264_SEARCH_PATHS: &[&str] = &["/opt/homebrew/lib/libopenh264.dylib"];
 /// On Windows the library is found next to the executable or via the DLL search
 /// order; a bare name also covers the working directory.
 #[cfg(windows)]
 const OPENH264_SEARCH_PATHS: &[&str] = &["openh264.dll"];
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 const OPENH264_SEARCH_PATHS: &[&str] = &[];
 
 /// Try to load an H.264 decoder.
