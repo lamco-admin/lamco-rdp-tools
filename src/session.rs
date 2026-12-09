@@ -1,9 +1,12 @@
 use std::{
+    io,
     path::Path,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 
@@ -31,6 +34,7 @@ use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, image::DecodedImage};
 use ironrdp_svc::ChannelFlags;
 use ironrdp_tokio::{FramedWrite, single_sequence_step_read, split_tokio_framed};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info, trace, warn};
 
 use crate::{
@@ -59,6 +63,8 @@ pub(crate) struct HeadlessSession {
     audio_state: Arc<Mutex<crate::audio::AudioState>>,
     metrics: SessionMetrics,
     peer_disconnected: bool,
+    /// `close` has released the transport; reads and writes now hit a `ClosedStream`.
+    closed: bool,
     server_addr: String,
     /// Calibration correction offsets applied to mouse coordinates
     calibration_offset: Option<(f64, f64)>,
@@ -254,6 +260,7 @@ impl HeadlessSession {
             audio_state,
             metrics: SessionMetrics::new(),
             peer_disconnected: false,
+            closed: false,
             server_addr: String::new(),
             calibration_offset: None,
             monitor_layout: Vec::new(),
@@ -267,6 +274,13 @@ impl HeadlessSession {
 
     pub(crate) fn server_address(&self) -> &str {
         &self.server_addr
+    }
+
+    /// Carry over what a user set for the session, not for one connection, when `reconnect`
+    /// swaps this session in for `previous`. What belongs to the old connection (the screen,
+    /// the counters, the monitor layout it was sent) starts over.
+    pub(crate) fn inherit_settings(&mut self, previous: &Self) {
+        self.calibration_offset = previous.calibration_offset;
     }
 
     pub(crate) fn set_calibration_offset(&mut self, offset_x: f64, offset_y: f64) {
@@ -775,12 +789,6 @@ impl HeadlessSession {
 
     pub(crate) fn session_uptime(&self) -> Duration {
         self.metrics.session_start.elapsed()
-    }
-
-    /// Mark the session as disconnected without actually closing the transport.
-    /// Useful in the REPL to allow reconnecting later.
-    pub(crate) fn force_disconnect(&mut self) {
-        self.peer_disconnected = true;
     }
 
     // --- Display resize ---
@@ -1717,20 +1725,148 @@ impl HeadlessSession {
         }
     }
 
-    /// Attempt graceful shutdown.
-    pub(crate) async fn shutdown(mut self) -> Result<()> {
+    /// End the connection: ask the server to close the session, shut the stream down and drop
+    /// the socket. A server that takes one client at a time can't accept the next until this
+    /// has happened, so `reconnect` calls it before it opens anything.
+    ///
+    /// Safe to call again, and after the server left first. The session stays usable as a
+    /// disconnected one: its last screen is still there and every read or write fails.
+    pub(crate) async fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.peer_disconnected = true;
+
+        let mut farewell = Vec::new();
         match self.active_stage.graceful_shutdown() {
             Ok(outputs) => {
                 for out in outputs {
                     if let ActiveStageOutput::ResponseFrame(frame) = out {
-                        let _ = self.writer.write_all(&frame).await;
+                        farewell.extend_from_slice(&frame);
                     }
                 }
             }
-            Err(e) => {
-                debug!("Graceful shutdown failed (expected if server already closed): {e}");
-            }
+            Err(e) => debug!("No shutdown request to send: {e}"),
         }
+
+        let (stream, _) = self.writer.get_inner_mut();
+        match tokio::time::timeout(CLOSE_TIMEOUT, end_stream(stream, &farewell)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!("Closing the connection: {e} (expected if the server left first)"),
+            Err(_) => debug!("The server didn't take the shutdown within {CLOSE_TIMEOUT:?}"),
+        }
+
+        // Dropping the real halves is what closes the socket.
+        let stream: ErasedStream = Box::new(ClosedStream);
+        (self.reader, self.writer) = split_tokio_framed(ironrdp_tokio::TokioFramed::new(stream));
+    }
+
+    /// Close the connection for good at the end of a run.
+    pub(crate) async fn shutdown(mut self) -> Result<()> {
+        self.close().await;
         Ok(())
+    }
+}
+
+/// Longest `close` waits on a server that has stopped reading.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Send the farewell frames, then end the stream so the server sees it end. On TLS that sends
+/// the close notification and the FIN.
+async fn end_stream<W: AsyncWrite + Unpin>(stream: &mut W, farewell: &[u8]) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    stream.write_all(farewell).await?;
+    stream.shutdown().await
+}
+
+/// What a closed session reads from and writes to: the end of the stream, and errors.
+struct ClosedStream;
+
+impl AsyncRead for ClosedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for ClosedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "the connection is closed",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_server_sees_the_farewell_and_then_the_end_of_the_stream() {
+        let (mut ours, mut theirs) = tokio::io::duplex(64);
+
+        end_stream(&mut ours, b"bye").await.expect("end the stream");
+
+        let mut seen = Vec::new();
+        theirs
+            .read_to_end(&mut seen)
+            .await
+            .expect("read to the end");
+        assert_eq!(seen, b"bye");
+    }
+
+    // oracle: regression rdpdo 1.5.0 `disconnect` set a flag and left the socket open
+    #[tokio::test]
+    async fn ending_the_stream_closes_it_and_does_not_just_say_so() {
+        let (mut ours, mut theirs) = tokio::io::duplex(64);
+
+        end_stream(&mut ours, b"").await.expect("end the stream");
+
+        assert_eq!(theirs.read(&mut [0u8; 8]).await.expect("read"), 0);
+        assert!(ours.write_all(b"more").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stopped_reading_can_be_given_up_on() {
+        // A full pipe nobody drains: the farewell can't be written.
+        let (mut ours, _theirs) = tokio::io::duplex(4);
+
+        let waited = tokio::time::timeout(
+            Duration::from_millis(100),
+            end_stream(&mut ours, &[0u8; 64]),
+        )
+        .await;
+
+        assert!(waited.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_closed_stream_reads_the_end_and_refuses_writes() {
+        let mut closed = ClosedStream;
+
+        assert_eq!(closed.read(&mut [0u8; 8]).await.expect("read"), 0);
+        let err = closed.write_all(b"x").await.expect_err("write");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        closed.shutdown().await.expect("shut down twice is fine");
     }
 }

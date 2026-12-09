@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "lamco-rdp-tools"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "chrono",

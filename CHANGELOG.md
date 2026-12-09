@@ -7,6 +7,35 @@ both binaries (`rdpsee`, `rdpdo`) ship together.
 
 ## [Unreleased]
 
+## [1.5.1] (2026-12-09)
+
+### Fixed
+
+- `rdpdo session` rejected `quit` as an unknown command when stdin wasn't a
+  terminal, so a session held through a fifo or pipe could only end on EOF. The
+  piped session sent every line to the command parser, so none of the REPL-only
+  commands that `rdpdo help session` lists ran there. Those are `quit`, `exit`,
+  `!`, `set`, `get`, `vars`, `disconnect` and `reconnect`. Piped and interactive
+  sessions now classify each line the same way, so all of them work in both.
+- `disconnect` and then `reconnect` in `rdpdo session` hung against a server that
+  takes one client at a time, such as the QEMU console target. `disconnect` only
+  set a flag and left the connection open, and `reconnect` opened the new
+  connection before it closed the old one, so the server never answered the new
+  one. Both modes were affected. `disconnect` now sends the shutdown request,
+  ends the stream and drops the socket, and `reconnect` does the same to the old
+  connection before it opens the new one. Variables and the calibration offset
+  carry over; the calibration offset was lost on every `reconnect` before. A
+  `reconnect` that fails, or gets no answer within 20 seconds, leaves the
+  session disconnected and ready for another `reconnect`, and a piped session
+  stays open through it. The interactive prompt also printed "Server
+  disconnected" every 200 ms after a `disconnect`; it prints once now.
+- `rdpdo session` was cut off after 30 seconds with a timeout error and exit
+  status 1, however long the script meant to hold it. The default
+  `--timeout` covered the whole run, the session included. The clock now stands
+  still while `session` reads commands, and it keeps bounding the connection and
+  the commands before and after `session`. Time that ran before the session
+  still counts against the budget. `rdpdo help session` and the man page say so.
+
 ## [1.5.0] (2026-12-09)
 
 ### Added

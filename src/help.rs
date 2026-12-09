@@ -1268,8 +1268,18 @@ static ALL_COMMANDS: &[CommandDoc] = &[
                 run with '!' prefix (e.g. '!ls /tmp'). Comments (#) and blank lines \
                 are ignored. When stdin is piped, reads silently until EOF. \
                 In interactive mode: readline editing, history (~/.config/rdpdo/history.txt), \
-                Ctrl+C cancels current input. Session variables with 'set'/'get'/'vars'. \
-                'disconnect' and 'reconnect' manage the connection without leaving the REPL.",
+                Ctrl+C cancels current input. In both modes, session variables work with \
+                'set'/'get'/'vars' ($NAME in a command line becomes its value), and \
+                'disconnect' and 'reconnect' manage the connection without leaving the REPL. \
+                'disconnect' closes the connection, and 'reconnect' closes any old one \
+                before it opens a new one, so it works against a server that takes one \
+                client at a time. Variables and the calibration offset carry over. A \
+                'reconnect' that fails (or gets no answer in 20 seconds) leaves the session \
+                disconnected, and you can try it again. A server that drops ends a piped \
+                session; a 'disconnect' the script asks for doesn't. The --timeout clock \
+                stands still while the session reads commands, so a session can stay open \
+                for as long as you like; it covers the connection and the commands before \
+                and after 'session'.",
     },
     CommandDoc {
         name: "status",

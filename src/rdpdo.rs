@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::{
@@ -41,18 +42,40 @@ pub async fn run_cli() {
         let _ = FAIL_CAPTURE_DIR.set(dir.clone());
     }
 
-    let timeout = Duration::from_secs(cli.timeout);
-    let result = tokio::time::timeout(timeout, run(&cli)).await;
+    let (clock_paused, _) = watch::channel(false);
+    let result = tokio::select! {
+        done = run(&cli, &clock_paused) => Some(done),
+        () = clock_runs_out(Duration::from_secs(cli.timeout), clock_paused.subscribe()) => None,
+    };
 
     match result {
-        Ok(Ok(soft_failures)) => std::process::exit(chain_exit_code(soft_failures)),
-        Ok(Err(e)) => {
+        Some(Ok(soft_failures)) => std::process::exit(chain_exit_code(soft_failures)),
+        Some(Err(e)) => {
             eprintln!("error: {e:#}");
             std::process::exit(EXIT_FAILURE);
         }
-        Err(_) => {
+        None => {
             eprintln!("error: timeout after {}s", cli.timeout);
             std::process::exit(EXIT_FAILURE);
+        }
+    }
+}
+
+/// Resolves once `budget` of running time has passed. Time spent with `paused` set doesn't
+/// count: a `session` held open by a script or a person has to outlive `--timeout`, which
+/// then keeps bounding the connection and the commands before and after it.
+async fn clock_runs_out(budget: Duration, mut paused: watch::Receiver<bool>) {
+    let mut left = budget;
+    loop {
+        while *paused.borrow_and_update() {
+            if paused.changed().await.is_err() {
+                break;
+            }
+        }
+        let started = Instant::now();
+        tokio::select! {
+            () = tokio::time::sleep(left) => return,
+            Ok(()) = paused.changed() => left = left.saturating_sub(started.elapsed()),
         }
     }
 }
@@ -110,7 +133,7 @@ fn next_fail_id() -> u32 {
 
 /// Runs the chain and returns how many `soft` commands failed in it.
 #[expect(clippy::too_many_lines)]
-async fn run(cli: &Cli) -> Result<usize> {
+async fn run(cli: &Cli, clock_paused: &watch::Sender<bool>) -> Result<usize> {
     let commands = cli::parse_commands(&cli.commands)?;
 
     // Handle offline-only commands (diff, convert, help) without connecting
@@ -223,7 +246,10 @@ async fn run(cli: &Cli) -> Result<usize> {
             Command::Session => {
                 pending_retry = 0;
                 pending_soft = false;
-                if let Err(e) = run_session_repl(&mut session, &dest, cli).await {
+                clock_paused.send_replace(true);
+                let held = run_session_repl(&mut session, &dest, cli).await;
+                clock_paused.send_replace(false);
+                if let Err(e) = held {
                     chain_error = Some(e);
                     break;
                 }
@@ -2492,8 +2518,8 @@ enum ReplLine {
 /// When stdin is a terminal, uses rustyline for readline editing and history.
 /// Ctrl+C cancels the current line (during input) or is ignored (during commands).
 /// When piped, reads silently until EOF — suitable for `echo "type hello" | rdpdo -s host session`.
-///
-/// REPL-only commands: `set KEY VALUE`, `get KEY`, `vars`, `disconnect`, `reconnect`.
+/// Both modes answer the same REPL-only commands (`quit`, `exit`, `set KEY VALUE`, `get KEY`,
+/// `vars`, `disconnect`, `reconnect`, `!shell`), see [`classify_repl_line`].
 async fn run_session_repl(
     session: &mut HeadlessSession,
     dest: &connection::Destination,
@@ -2519,28 +2545,232 @@ async fn run_session_repl(
     if interactive {
         run_repl_interactive(session, dest, cli, &mut variables).await
     } else {
-        run_repl_piped(session, &mut variables).await
+        run_repl_piped(session, dest, cli, &mut variables).await
+    }
+}
+
+/// What one line typed into the REPL asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplInput<'a> {
+    /// Blank line or comment.
+    Skip,
+    Quit,
+    Disconnect,
+    Reconnect,
+    Vars,
+    Set(&'a str, &'a str),
+    SetUsage,
+    Get(&'a str),
+    Shell(&'a str),
+    /// Anything else goes to the command parser.
+    Command(&'a str),
+}
+
+/// What the REPL does after a line.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplFlow {
+    Continue,
+    Quit,
+    /// `disconnect` marked the session closed but the user stays in the REPL.
+    Disconnected,
+}
+
+/// Sort a REPL line into a REPL-only command or an rdpdo command.
+///
+/// Interactive and piped mode both go through here, so a command that `rdpdo help session`
+/// documents can't work in one and fall through to the command parser in the other. Surrounding
+/// whitespace, including the `\r` of a CRLF line, is dropped before the match.
+fn classify_repl_line(raw: &str) -> ReplInput<'_> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return ReplInput::Skip;
+    }
+
+    match line {
+        "quit" | "exit" => return ReplInput::Quit,
+        "disconnect" => return ReplInput::Disconnect,
+        "reconnect" => return ReplInput::Reconnect,
+        "vars" => return ReplInput::Vars,
+        _ => {}
+    }
+
+    if let Some(rest) = line.strip_prefix("set ") {
+        return match rest.split_once(' ') {
+            Some((key, value)) => ReplInput::Set(key, value),
+            None => ReplInput::SetUsage,
+        };
+    }
+    if let Some(key) = line.strip_prefix("get ") {
+        return ReplInput::Get(key.trim());
+    }
+    if let Some(shell_cmd) = line.strip_prefix('!') {
+        return ReplInput::Shell(shell_cmd);
+    }
+
+    ReplInput::Command(line)
+}
+
+/// Run one REPL line against the session (shared by interactive and piped modes).
+async fn run_repl_line(
+    session: &mut HeadlessSession,
+    dest: &connection::Destination,
+    cli: &Cli,
+    variables: &mut std::collections::HashMap<String, String>,
+    raw: &str,
+) -> ReplFlow {
+    match classify_repl_line(raw) {
+        ReplInput::Skip => {}
+        ReplInput::Quit => return ReplFlow::Quit,
+        ReplInput::Disconnect => {
+            let already = session.peer_disconnected();
+            // Also when the server left first: this releases the socket it left behind.
+            session.close().await;
+            if already {
+                eprintln!("Already disconnected.");
+            } else {
+                eprintln!("Disconnected. Use 'reconnect' to re-establish.");
+            }
+            return ReplFlow::Disconnected;
+        }
+        ReplInput::Reconnect => {
+            if !reconnect_session(session, dest, cli, variables).await {
+                return ReplFlow::Disconnected;
+            }
+        }
+        ReplInput::Vars => {
+            if variables.is_empty() {
+                eprintln!("No variables set.");
+            } else {
+                let mut keys: Vec<&String> = variables.keys().collect();
+                keys.sort();
+                for k in keys {
+                    eprintln!("  {k} = {}", variables[k]);
+                }
+            }
+        }
+        ReplInput::Set(key, value) => {
+            variables.insert(key.to_owned(), value.to_owned());
+            eprintln!("  {key} = {value}");
+        }
+        ReplInput::SetUsage => eprintln!("usage: set KEY VALUE"),
+        ReplInput::Get(key) => match variables.get(key) {
+            Some(val) => println!("{val}"),
+            None => eprintln!("variable '{key}' not set"),
+        },
+        ReplInput::Shell(shell_cmd) => {
+            let status = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(shell_cmd)
+                .status()
+                .await;
+            match status {
+                Ok(s) if !s.success() => {
+                    eprintln!("shell: exit {}", s.code().unwrap_or(-1));
+                }
+                Err(e) => eprintln!("shell: {e}"),
+                _ => {}
+            }
+        }
+        ReplInput::Command(line) => {
+            let expanded = substitute_repl_vars(line, variables);
+            repl_dispatch_line(session, &expanded, variables).await;
+        }
+    }
+    ReplFlow::Continue
+}
+
+/// How long `reconnect` waits for the server to answer before it gives up.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the REPL serves the connection before it looks at its input again.
+const IDLE_SLICE: Duration = Duration::from_millis(200);
+
+/// Replace the session with a fresh connection to the same server; false if that failed.
+///
+/// The old connection is closed first, not after the new one is up: a server that takes one
+/// client at a time (the QEMU console target) doesn't answer a second connection until the
+/// first has ended, so opening before closing never finished. On a failure the session stays
+/// the closed old one, so `reconnect` can be tried again.
+async fn reconnect_session(
+    session: &mut HeadlessSession,
+    dest: &connection::Destination,
+    cli: &Cli,
+    variables: &mut std::collections::HashMap<String, String>,
+) -> bool {
+    eprintln!("Reconnecting to {}...", dest.addr_string());
+    session.close().await;
+
+    let connector_config = connection::build_connector_config(
+        cli.user.as_deref(),
+        cli.password.as_deref(),
+        cli.no_auth,
+        cli.no_nla,
+        cli.width,
+        cli.height,
+    );
+    let connected = tokio::time::timeout(
+        RECONNECT_TIMEOUT,
+        connection::connect_headless(dest, connector_config),
+    )
+    .await;
+    let result = match connected {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
+            eprintln!("reconnect failed: {e:#} (still disconnected, 'reconnect' tries again)");
+            return false;
+        }
+        Err(_) => {
+            eprintln!(
+                "reconnect failed: no answer from {} within {}s (still disconnected, 'reconnect' \
+                 tries again)",
+                dest.addr_string(),
+                RECONNECT_TIMEOUT.as_secs()
+            );
+            return false;
+        }
+    };
+
+    let mut fresh = HeadlessSession::from_connect_result(result);
+    fresh.set_server_addr(&cli.server);
+    fresh.inherit_settings(session);
+    *session = fresh;
+
+    let (w, h) = session.image_dimensions();
+    variables.insert("width".to_owned(), w.to_string());
+    variables.insert("height".to_owned(), h.to_string());
+
+    // Wait for the first decoded screen content
+    let wait = Duration::from_secs_f64(cli.frame_wait.max(0.0));
+    let _ = session.wait_for_content(wait).await;
+    eprintln!("Reconnected.");
+    true
+}
+
+/// Serve the connection for one slice while the REPL waits for input.
+///
+/// A session that has ended has nothing to serve, and `run_for` on it returns at once, so a
+/// loop that calls it would spin.
+async fn serve_idle(session: &mut HeadlessSession) {
+    if session.peer_disconnected() {
+        tokio::time::sleep(IDLE_SLICE).await;
+    } else {
+        let _ = session.run_for(IDLE_SLICE).await;
     }
 }
 
 /// Piped (non-interactive) REPL: read from stdin line by line.
 async fn run_repl_piped(
     session: &mut HeadlessSession,
+    dest: &connection::Destination,
+    cli: &Cli,
     variables: &mut std::collections::HashMap<String, String>,
 ) -> Result<()> {
-    let mut line_task = tokio::task::spawn_blocking(|| {
-        use std::io::BufRead;
-        let stdin = std::io::stdin();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(line)),
-            Err(e) => Err(anyhow::anyhow!("stdin: {e}")),
-        }
-    });
+    let mut line_task = spawn_stdin_line();
+    // A server that drops ends a piped session, but a `disconnect` the script asked for doesn't.
+    let mut left_on_request = false;
 
     loop {
-        if session.peer_disconnected() {
+        if session.peer_disconnected() && !left_on_request {
             eprintln!("Server disconnected.");
             break;
         }
@@ -2551,8 +2781,8 @@ async fn run_repl_piped(
                 result = &mut line_task => {
                     break result.map_err(|e| anyhow::anyhow!("stdin task: {e}"))??;
                 }
-                _ = session.run_for(Duration::from_millis(200)) => {
-                    if session.peer_disconnected() {
+                () = serve_idle(session) => {
+                    if session.peer_disconnected() && !left_on_request {
                         return Ok(());
                     }
                 }
@@ -2563,29 +2793,32 @@ async fn run_repl_piped(
             break;
         };
 
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            repl_dispatch_line(session, trimmed, variables).await;
+        match run_repl_line(session, dest, cli, variables, &raw).await {
+            ReplFlow::Quit => break,
+            ReplFlow::Disconnected => left_on_request = true,
+            ReplFlow::Continue => left_on_request &= session.peer_disconnected(),
         }
 
-        // Spawn next read
-        line_task = tokio::task::spawn_blocking(|| {
-            use std::io::BufRead;
-            let stdin = std::io::stdin();
-            let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => Ok(None),
-                Ok(_) => Ok(Some(line)),
-                Err(e) => Err(anyhow::anyhow!("stdin: {e}")),
-            }
-        });
+        line_task = spawn_stdin_line();
     }
 
     Ok(())
 }
 
+/// Read one line from stdin on a blocking thread; `None` is EOF.
+fn spawn_stdin_line() -> tokio::task::JoinHandle<Result<Option<String>>> {
+    tokio::task::spawn_blocking(|| {
+        use std::io::BufRead;
+        let mut line = String::new();
+        match std::io::stdin().lock().read_line(&mut line) {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(line)),
+            Err(e) => Err(anyhow::anyhow!("stdin: {e}")),
+        }
+    })
+}
+
 /// Interactive REPL using rustyline in a dedicated thread.
-#[expect(clippy::too_many_lines)]
 async fn run_repl_interactive(
     session: &mut HeadlessSession,
     dest: &connection::Destination,
@@ -2650,6 +2883,7 @@ async fn run_repl_interactive(
     });
 
     // Main async loop: receive lines from readline thread, process RDP traffic
+    let mut told_of_disconnect = false;
     loop {
         let line = loop {
             tokio::select! {
@@ -2657,9 +2891,10 @@ async fn run_repl_interactive(
                 msg = rx.recv() => {
                     break msg;
                 }
-                _ = session.run_for(Duration::from_millis(200)) => {
-                    if session.peer_disconnected() {
+                () = serve_idle(session) => {
+                    if session.peer_disconnected() && !told_of_disconnect {
                         eprintln!("\nServer disconnected. Use 'reconnect' or 'quit'.");
+                        told_of_disconnect = true;
                     }
                 }
             }
@@ -2679,119 +2914,16 @@ async fn run_repl_interactive(
                 break;
             }
             ReplLine::Input(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
+                let flow = run_repl_line(session, dest, cli, variables, &raw).await;
+                if flow == ReplFlow::Quit {
+                    break;
                 }
-
-                match trimmed {
-                    "quit" | "exit" => break,
-                    "disconnect" => {
-                        if session.peer_disconnected() {
-                            eprintln!("Already disconnected.");
-                        } else {
-                            session.force_disconnect();
-                            eprintln!("Disconnected. Use 'reconnect' to re-establish.");
-                        }
-                        continue;
-                    }
-                    "reconnect" => {
-                        eprintln!("Reconnecting to {}...", dest.addr_string());
-                        let connector_config = connection::build_connector_config(
-                            cli.user.as_deref(),
-                            cli.password.as_deref(),
-                            cli.no_auth,
-                            cli.no_nla,
-                            cli.width,
-                            cli.height,
-                        );
-                        match connection::connect_headless(dest, connector_config).await {
-                            Ok(result) => {
-                                let old = std::mem::replace(
-                                    session,
-                                    HeadlessSession::from_connect_result(result),
-                                );
-                                session.set_server_addr(&cli.server);
-
-                                // Update prompt
-                                if let Ok(mut p) = prompt.lock() {
-                                    *p = format!("rdpdo[{}]> ", session.server_address());
-                                }
-
-                                // Update built-in variables
-                                let (w, h) = session.image_dimensions();
-                                variables.insert("width".to_owned(), w.to_string());
-                                variables.insert("height".to_owned(), h.to_string());
-
-                                // Shut down old session in the background
-                                let _ = old.shutdown().await;
-
-                                // Wait for the first decoded screen content
-                                let wait = Duration::from_secs_f64(cli.frame_wait.max(0.0));
-                                let _ = session.wait_for_content(wait).await;
-                                eprintln!("Reconnected.");
-                            }
-                            Err(e) => {
-                                eprintln!("reconnect failed: {e:#}");
-                            }
-                        }
-                        continue;
-                    }
-                    "vars" => {
-                        if variables.is_empty() {
-                            eprintln!("No variables set.");
-                        } else {
-                            let mut keys: Vec<&String> = variables.keys().collect();
-                            keys.sort();
-                            for k in keys {
-                                eprintln!("  {k} = {}", variables[k]);
-                            }
-                        }
-                        continue;
-                    }
-                    _ => {}
+                // A connection the line ended itself was reported by that line.
+                told_of_disconnect = flow == ReplFlow::Disconnected
+                    || (told_of_disconnect && session.peer_disconnected());
+                if let Ok(mut p) = prompt.lock() {
+                    *p = format!("rdpdo[{}]> ", session.server_address());
                 }
-
-                // Handle set/get as REPL-only commands
-                if let Some(rest) = trimmed.strip_prefix("set ") {
-                    let parts: Vec<&str> = rest.splitn(2, ' ').collect();
-                    if parts.len() == 2 {
-                        variables.insert(parts[0].to_owned(), parts[1].to_owned());
-                        eprintln!("  {0} = {1}", parts[0], parts[1]);
-                    } else {
-                        eprintln!("usage: set KEY VALUE");
-                    }
-                    continue;
-                }
-                if let Some(key) = trimmed.strip_prefix("get ") {
-                    let key = key.trim();
-                    match variables.get(key) {
-                        Some(val) => println!("{val}"),
-                        None => eprintln!("variable '{key}' not set"),
-                    }
-                    continue;
-                }
-
-                // Shell escape
-                if let Some(shell_cmd) = trimmed.strip_prefix('!') {
-                    let status = tokio::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(shell_cmd)
-                        .status()
-                        .await;
-                    match status {
-                        Ok(s) if !s.success() => {
-                            eprintln!("shell: exit {}", s.code().unwrap_or(-1));
-                        }
-                        Err(e) => eprintln!("shell: {e}"),
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                // Substitute variables in the line before parsing
-                let expanded = substitute_repl_vars(trimmed, variables);
-                repl_dispatch_line(session, &expanded, variables).await;
             }
         }
     }
@@ -2944,6 +3076,104 @@ mod tests {
         assert_eq!(chain_exit_code(0), 0);
         assert_eq!(chain_exit_code(1), 3);
         assert_eq!(chain_exit_code(4), 3);
+    }
+
+    // oracle: regression rdpdo 1.5.0 held session, which `--timeout` cut off after 30 s
+    #[tokio::test]
+    async fn the_timeout_clock_stands_still_while_a_session_is_held() {
+        let (paused, _) = watch::channel(false);
+        let clock = clock_runs_out(Duration::from_millis(150), paused.subscribe());
+        tokio::pin!(clock);
+
+        paused.send_replace(true);
+        let held = tokio::time::timeout(Duration::from_millis(500), &mut clock).await;
+        assert!(held.is_err(), "the clock ran out during a held session");
+
+        paused.send_replace(false);
+        let after = tokio::time::timeout(Duration::from_secs(3), &mut clock).await;
+        assert!(after.is_ok(), "the clock never ran out after the session");
+    }
+
+    // oracle: mutant a clock that restarts its whole budget when the session ends
+    #[tokio::test]
+    async fn the_timeout_clock_keeps_what_ran_before_the_session() {
+        let (paused, _) = watch::channel(false);
+        let clock = clock_runs_out(Duration::from_millis(400), paused.subscribe());
+        tokio::pin!(clock);
+
+        let before = tokio::time::timeout(Duration::from_millis(250), &mut clock).await;
+        assert!(before.is_err());
+        paused.send_replace(true);
+        let held = tokio::time::timeout(Duration::from_millis(500), &mut clock).await;
+        assert!(held.is_err());
+
+        // 250 ms of the 400 ms budget ran before the pause, so about 150 ms are left.
+        paused.send_replace(false);
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), &mut clock)
+            .await
+            .expect("the clock never ran out after the session");
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "the clock restarted its whole budget after the session: {:?}",
+            started.elapsed()
+        );
+    }
+
+    // oracle: regression rdpdo 1.5.0 held session, whose piped `quit` was rejected as an unknown command
+    #[test]
+    fn quit_and_exit_end_a_session_in_any_line_form() {
+        for line in [
+            "quit",
+            "exit",
+            "quit\n",
+            "quit\r\n",
+            "  exit  ",
+            "\tquit \r\n",
+        ] {
+            assert_eq!(classify_repl_line(line), ReplInput::Quit, "{line:?}");
+        }
+    }
+
+    // oracle: regression rdpdo 1.5.0 piped session, which sent every REPL-only command to the parser
+    #[test]
+    fn every_repl_only_command_is_classified_before_the_parser() {
+        assert_eq!(classify_repl_line("disconnect\n"), ReplInput::Disconnect);
+        assert_eq!(classify_repl_line("reconnect"), ReplInput::Reconnect);
+        assert_eq!(classify_repl_line("vars\r\n"), ReplInput::Vars);
+        assert_eq!(
+            classify_repl_line("set pw hunter two"),
+            ReplInput::Set("pw", "hunter two")
+        );
+        assert_eq!(classify_repl_line("set pw"), ReplInput::SetUsage);
+        assert_eq!(classify_repl_line("get  pw "), ReplInput::Get("pw"));
+        assert_eq!(classify_repl_line("!ls /tmp"), ReplInput::Shell("ls /tmp"));
+    }
+
+    #[test]
+    fn blank_lines_and_comments_are_skipped() {
+        for line in ["", "\n", "   \r\n", "# quit", "  # type hello"] {
+            assert_eq!(classify_repl_line(line), ReplInput::Skip, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn rdpdo_commands_and_near_misses_reach_the_parser() {
+        for line in [
+            "type hello",
+            "key enter",
+            "status",
+            "quitter",
+            "type quit",
+            "setup",
+            "set",
+        ] {
+            assert_eq!(
+                classify_repl_line(line),
+                ReplInput::Command(line),
+                "{line:?}"
+            );
+        }
     }
 
     // oracle: regression rdpdo 1.3.0 unlock and login --verify, which only logged and passed

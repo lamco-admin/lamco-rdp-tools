@@ -35,7 +35,7 @@ Disable NLA/CredSSP; use TLS-only authentication.
 Skip authentication entirely (for servers running with \-\-no-auth).
 .TP
 .BI \-\-timeout " SECONDS"
-Overall session timeout (default: 30).
+Overall timeout (default: 30). The clock stands still while \fBsession\fR reads commands, so a held session isn't cut off.
 .TP
 .BI \-\-width " PIXELS"
 Desktop width (default: 1920).

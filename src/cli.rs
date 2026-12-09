@@ -50,7 +50,7 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub no_auth: bool,
 
-    /// Overall timeout in seconds
+    /// Overall timeout in seconds. The clock stands still while `session` reads commands
     #[arg(long, default_value_t = 30)]
     pub timeout: u64,
 
