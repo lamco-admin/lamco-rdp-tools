@@ -296,7 +296,7 @@ fn failure_name(code: FailureCode) -> String {
 }
 
 /// Capability requirements for `--ci` gating.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Expectations {
     reachable: bool,
     tls: bool,
@@ -318,6 +318,19 @@ impl Expectations {
                     bail!("unknown --expect capability '{other}' (use: reachable, tls, nla, egfx)")
                 }
             }
+        }
+        Ok(expected)
+    }
+
+    /// Expectations for a `--ci` gate. A gate with nothing to check passes every
+    /// target, including unreachable ones, so it is refused instead.
+    pub(crate) fn for_ci(spec: Option<&str>) -> Result<Self> {
+        let expected = Self::parse(spec.unwrap_or(""))?;
+        if expected == Self::default() {
+            bail!(
+                "--ci needs --expect: a gate with no expectation passes every target. \
+                 Pass --expect with one or more of: reachable, tls, nla, egfx"
+            );
         }
         Ok(expected)
     }
@@ -390,4 +403,31 @@ pub(crate) async fn scan_many(targets: Vec<Destination>, timeout: Duration) -> V
         }
     }
     reports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unreachable_report() -> ProbeReport {
+        ProbeReport::blank("203.0.113.1:3389".to_owned())
+    }
+
+    #[test]
+    fn ci_without_expect_is_a_usage_error() {
+        let err = Expectations::for_ci(None).expect_err("a gate with no expectation must fail");
+        assert!(err.to_string().contains("--expect"), "{err}");
+    }
+
+    #[test]
+    fn ci_with_blank_expect_is_a_usage_error() {
+        assert!(Expectations::for_ci(Some("")).is_err());
+        assert!(Expectations::for_ci(Some(" , ")).is_err());
+    }
+
+    #[test]
+    fn ci_with_an_expectation_gates_an_unreachable_target() {
+        let expected = Expectations::for_ci(Some("reachable")).unwrap();
+        assert!(!unreachable_report().meets(&expected));
+    }
 }

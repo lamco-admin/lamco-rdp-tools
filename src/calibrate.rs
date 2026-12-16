@@ -69,6 +69,20 @@ pub(crate) fn parse_grid(spec: &str) -> Result<(u32, u32)> {
     Ok((cols, rows))
 }
 
+/// Shell command typed into the remote session to save the clipboard as the
+/// calibration page and open it. Works with wl-paste (Wayland) or xclip (X11).
+///
+/// The file goes in a private per-user directory on the remote host
+/// (`$XDG_RUNTIME_DIR/rdpdo`, else `/tmp/rdpdo-<uid>`), not a fixed name in
+/// shared `/tmp` that another user could pre-create or symlink.
+fn calibration_command() -> String {
+    "bash -c 'd=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/rdpdo}; d=${d:-/tmp/rdpdo-$(id -u)}; \
+     mkdir -p -m 700 \"$d\" || exit 1; f=$d/rdpdo-cal.html; \
+     wl-paste > \"$f\" 2>/dev/null || xclip -selection clipboard -o > \"$f\"; \
+     xdg-open \"$f\"' &"
+        .to_owned()
+}
+
 /// Deploy calibration page via clipboard method.
 ///
 /// Sets the HTML content to clipboard, then types a shell command to
@@ -78,11 +92,7 @@ pub(crate) async fn deploy_via_clipboard(session: &mut HeadlessSession) -> Resul
     session.set_clipboard(CALIBRATION_HTML).await?;
     session.run_for(Duration::from_millis(500)).await?;
 
-    // Type command to save clipboard to file and open in browser
-    // Works with wl-paste (Wayland) or xclip (X11)
-    let cmd = "bash -c 'wl-paste > /tmp/rdpdo-cal.html 2>/dev/null || \
-               xclip -selection clipboard -o > /tmp/rdpdo-cal.html; \
-               xdg-open /tmp/rdpdo-cal.html' &";
+    let cmd = calibration_command();
 
     // Open a terminal first (most desktops have a terminal shortcut)
     // We'll try the generic approach: open a run dialog or terminal
@@ -90,7 +100,7 @@ pub(crate) async fn deploy_via_clipboard(session: &mut HeadlessSession) -> Resul
 
     // Use keyboard shortcut to open terminal (compositor-dependent)
     // For now, assume a terminal is already open or use a generic approach
-    session.send_text(cmd).await?;
+    session.send_text(&cmd).await?;
     session.send_key_combo("enter").await?;
 
     // Wait for browser to open and page to render
@@ -322,12 +332,74 @@ pub(crate) fn load_profile(
     Ok(profile)
 }
 
-/// Apply calibration correction to coordinates.
-pub(crate) fn apply_correction(x: u16, y: u16, profile: &CalibrationProfile) -> (u16, u16) {
-    let corrected_x = f64::from(x) - profile.correction.offset_x;
-    let corrected_y = f64::from(y) - profile.correction.offset_y;
-    // Clamp to valid range
-    let cx = corrected_x.round().max(0.0) as u16;
-    let cy = corrected_y.round().max(0.0) as u16;
-    (cx, cy)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_command_does_not_use_a_fixed_tmp_name() {
+        let cmd = calibration_command();
+        assert!(!cmd.contains("/tmp/rdpdo-cal.html"), "{cmd}");
+        assert!(cmd.contains("mkdir -p -m 700"), "{cmd}");
+    }
+
+    /// Run the command against stub wl-paste and xdg-open programs and check that
+    /// the page lands in a private directory under `XDG_RUNTIME_DIR`.
+    #[cfg(unix)]
+    #[test]
+    fn calibration_command_writes_into_a_private_runtime_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("rdpdo-cal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let runtime = base.join("run");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let opened = base.join("opened");
+        for (name, body) in [
+            ("wl-paste", "#!/bin/sh\necho '<html></html>'\n".to_owned()),
+            (
+                "xdg-open",
+                format!("#!/bin/sh\necho \"$1\" > '{}'\n", opened.display()),
+            ),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path_var = format!("{}:/usr/bin:/bin", bin.display());
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(calibration_command())
+            .env("PATH", path_var)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // The command backgrounds itself, so wait for the stub opener to run.
+        for _ in 0..100 {
+            if opened.exists() && std::fs::read_to_string(&opened).is_ok_and(|s| !s.is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let page = runtime.join("rdpdo").join("rdpdo-cal.html");
+        assert_eq!(
+            std::fs::read_to_string(&opened).unwrap().trim(),
+            page.to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&page).unwrap().trim(),
+            "<html></html>"
+        );
+        let mode = std::fs::metadata(runtime.join("rdpdo"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

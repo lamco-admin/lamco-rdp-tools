@@ -9,7 +9,8 @@ pub(crate) struct ScriptVars {
     pub height: u16,
 }
 
-/// Parse a .rdpdo-script file into a flat sequence of commands.
+/// Parse a .rdpdo-script file into a flat sequence of commands, substituting
+/// variables when a context is given.
 ///
 /// Format:
 /// - One command per line (same syntax as CLI positional args)
@@ -17,11 +18,6 @@ pub(crate) struct ScriptVars {
 /// - Blank lines are ignored
 /// - Double-quoted strings preserve internal whitespace
 /// - Variables: `{env:VAR}`, `{width}`, `{height}`, `{server}`
-pub(crate) fn parse_script(path: &str) -> Result<Vec<Command>> {
-    parse_script_with_vars(path, None)
-}
-
-/// Parse script with variable substitution context.
 pub(crate) fn parse_script_with_vars(
     path: &str,
     vars: Option<&ScriptVars>,

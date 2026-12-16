@@ -13,8 +13,6 @@ use tracing::debug;
 /// Captured audio state shared between the RDPSND backend and the session.
 #[derive(Debug)]
 pub(crate) struct AudioState {
-    /// True once the RDPSND channel is negotiated and ready.
-    pub ready: bool,
     /// Whether we're currently recording audio data.
     pub recording: bool,
     /// Accumulated PCM samples during recording.
@@ -47,7 +45,6 @@ impl From<&AudioFormat> for CaptureFormat {
 impl AudioState {
     pub(crate) fn new() -> Self {
         Self {
-            ready: false,
             recording: false,
             pcm_buffer: Vec::new(),
             capture_format: None,

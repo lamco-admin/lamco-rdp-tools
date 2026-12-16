@@ -173,15 +173,3 @@ pub(crate) fn login_commands(
     let substituted = substitute_placeholders(&script, &vars);
     parse_profile_script(&substituted)
 }
-
-/// List available built-in profiles for a category.
-pub(crate) fn list_builtin_profiles(category: &str) -> Vec<&'static str> {
-    match category {
-        "accept-portal" => vec![
-            "gnome49", "gnome46", "kde", "sway", "hyprland", "niri", "cosmic",
-        ],
-        "unlock" => vec!["default", "kde"],
-        "login" => vec!["default", "domain", "windows"],
-        _ => vec![],
-    }
-}

@@ -10,6 +10,8 @@ use ironrdp_cliprdr::{
 use ironrdp_core::impl_as_any;
 use tracing::debug;
 
+use crate::workdir;
+
 /// Format ID we use when advertising `FileGroupDescriptorW`.
 /// Must be in the dynamic range (>= 0xC000).
 pub(crate) const FILE_LIST_FORMAT_ID: ClipboardFormatId = ClipboardFormatId(0xC0A0);
@@ -52,7 +54,6 @@ pub(crate) struct ClipboardState {
 #[derive(Debug, Clone)]
 pub(crate) struct ReceivedFileInfo {
     pub name: String,
-    pub size: Option<u64>,
 }
 
 /// Data received from a file contents response.
@@ -106,8 +107,9 @@ impl ClipboardBackend {
 }
 
 impl CliprdrBackend for ClipboardBackend {
-    fn temporary_directory(&self) -> &'static str {
-        "/tmp/rdpdo-cliprdr"
+    fn temporary_directory(&self) -> &str {
+        static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| workdir::scratch_subdir("cliprdr").display().to_string())
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
@@ -182,7 +184,6 @@ impl CliprdrBackend for ClipboardBackend {
                 .iter()
                 .map(|fd| ReceivedFileInfo {
                     name: fd.name.clone(),
-                    size: fd.file_size,
                 })
                 .collect();
             state.received_file_list = Some(infos);

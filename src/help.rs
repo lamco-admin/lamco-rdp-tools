@@ -414,7 +414,8 @@ static ALL_COMMANDS: &[CommandDoc] = &[
         ],
         needs_connection: true,
         notes: "Uses Pearson correlation on full-screen grayscale comparison. On timeout, \
-                saves the best-matching frame to /tmp/rdpdo-fail-NNN.png and reports \
+                saves the best-matching frame to rdpdo-fail-NNN.png in the per-user scratch \
+                directory ($XDG_RUNTIME_DIR/rdpdo, or rdpdo-<user> in the temp directory) and reports \
                 the best score achieved. Exit code 1 on timeout.",
     },
     CommandDoc {
@@ -457,7 +458,8 @@ static ALL_COMMANDS: &[CommandDoc] = &[
         ],
         needs_connection: true,
         notes: "Combines `waitfor` + `click` at the matched location. For needle sets, \
-                clicks the needle's click_point (from JSON) or the screen center as fallback.",
+                clicks the needle's click_point (from JSON). A matched needle with no \
+                click_point is an error.",
     },
     CommandDoc {
         name: "rexpect",
@@ -584,8 +586,9 @@ static ALL_COMMANDS: &[CommandDoc] = &[
             "rdpdo -s host key enter wait-change 10",
         ],
         needs_connection: true,
-        notes: "Waits for any new graphics frame. Useful to verify an action caused \
-                a visible response before continuing.",
+        notes: "Waits until the screen's pixels differ from what they were when the \
+                command started. A redraw that repaints the same picture doesn't count. \
+                Useful to verify an action caused a visible response before continuing.",
     },
     // ── Clipboard ───────────────────────────────────────────────────
     CommandDoc {
@@ -677,7 +680,10 @@ static ALL_COMMANDS: &[CommandDoc] = &[
         summary: "Multi-monitor control (list, set)",
         syntax: "monitor <action> [args]",
         args: &[
-            ("list", "Print current monitor layout as JSON."),
+            (
+                "list",
+                "Print the monitor layout this client knows, as JSON, with its source.",
+            ),
             (
                 "set <WIDTHxHEIGHT[+WIDTHxHEIGHT...]>",
                 "Set one or more monitors, left to right, first entry primary.",
@@ -693,8 +699,12 @@ static ALL_COMMANDS: &[CommandDoc] = &[
         notes: "Uses RDP DisplayControl (MS-RDPEDISP) for dynamic layout changes. Each \
                 additional monitor is tiled immediately to the right of the previous \
                 one at top=0; use `capture <path> LEFT,TOP,WIDTH,HEIGHT` to grab a \
-                single monitor's region from the composited frame (`monitor list` \
-                reports each monitor's left/top/width/height after `set`).",
+                single monitor's region from the composited frame. `monitor list` \
+                reports each monitor's left/top/width/height, but the server never \
+                sends its own layout: the output says \"source\" is either \
+                \"requested-layout\" (what `monitor set` last asked for) or \
+                \"frame-size\" (one monitor sized to the desktop), and \
+                \"server_reported\" is always false.",
     },
     // ── Audio ───────────────────────────────────────────────────────
     CommandDoc {

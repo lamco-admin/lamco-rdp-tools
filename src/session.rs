@@ -713,11 +713,6 @@ impl HeadlessSession {
         }
     }
 
-    /// Duration since the last graphics frame was received, or None if no frames yet.
-    pub(crate) fn time_since_last_frame(&self) -> Option<Duration> {
-        self.metrics.frame_times.last().map(Instant::elapsed)
-    }
-
     /// Wait until no new frames arrive for `stillness` duration.
     /// Returns true if the screen settled, false on timeout.
     pub(crate) async fn wait_still(
@@ -769,10 +764,21 @@ impl HeadlessSession {
         }
     }
 
-    /// Wait until a new graphics frame arrives.
-    /// Returns true if a change was detected, false on timeout.
+    /// Wait until the screen's pixels differ from what they are now.
+    /// Returns true if a change was detected, false on timeout or disconnect.
+    ///
+    /// A frame that repaints identical pixels doesn't count: only a frame whose
+    /// content hashes differently from the starting screen does.
     pub(crate) async fn wait_change(&mut self, timeout: Duration) -> Result<bool> {
-        self.wait_for_frame(timeout).await
+        let baseline = frame_hash(&self.current_frame());
+        until_hash_differs(timeout, baseline, async |remaining| {
+            if self.wait_for_frame(remaining).await? {
+                Ok(Some(frame_hash(&self.current_frame())))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
     }
 
     pub(crate) fn peer_disconnected(&self) -> bool {
@@ -887,12 +893,6 @@ impl HeadlessSession {
             .process_fastpath_input(&mut self.image, events)
             .map_err(|e| anyhow::anyhow!("process input: {e}"))?;
         self.dispatch_outputs(outputs).await
-    }
-
-    /// Send a single key press+release by scancode.
-    pub(crate) async fn send_key(&mut self, scancode: u16) -> Result<()> {
-        let events = self.input_injector.type_scancode(scancode);
-        self.send_input_events(&events).await
     }
 
     /// Parse a key spec (e.g. "ctrl-c", "enter") and send the combo.
@@ -1815,6 +1815,38 @@ impl AsyncWrite for ClosedStream {
     }
 }
 
+/// Hash of a frame's pixels, to tell a repaint of the same picture from a change.
+fn frame_hash(frame: &image::RgbaImage) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (frame.width(), frame.height()).hash(&mut hasher);
+    frame.as_raw().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Call `next_frame` with the time left until it reports a frame's hash, and
+/// return true once that hash differs from `baseline`. `next_frame` returns
+/// `None` when no frame arrived in time or the peer went away.
+async fn until_hash_differs(
+    timeout: Duration,
+    baseline: u64,
+    mut next_frame: impl AsyncFnMut(Duration) -> Result<Option<u64>>,
+) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        match next_frame(remaining).await? {
+            None => return Ok(false),
+            Some(hash) if hash != baseline => return Ok(true),
+            Some(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1868,5 +1900,55 @@ mod tests {
         let err = closed.write_all(b"x").await.expect_err("write");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         closed.shutdown().await.expect("shut down twice is fine");
+    }
+
+    #[tokio::test]
+    async fn a_repaint_of_the_same_pixels_is_not_a_change() {
+        let mut frames = vec![Some(7), Some(7), Some(7)].into_iter();
+        let changed = until_hash_differs(Duration::from_secs(5), 7, async |_| {
+            Ok(frames.next().unwrap_or(None))
+        })
+        .await
+        .unwrap();
+        assert!(!changed, "three identical frames then silence");
+    }
+
+    #[tokio::test]
+    async fn a_frame_with_different_pixels_is_a_change() {
+        let mut frames = vec![Some(7), Some(7), Some(9)].into_iter();
+        let mut seen = 0;
+        let changed = until_hash_differs(Duration::from_secs(5), 7, async |_| {
+            seen += 1;
+            Ok(frames.next().unwrap_or(None))
+        })
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_eq!(seen, 3, "the identical redraws were skipped, not counted");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_or_disconnect_is_not_a_change() {
+        let changed = until_hash_differs(Duration::ZERO, 7, async |_| Ok(Some(9)))
+            .await
+            .unwrap();
+        assert!(!changed);
+        let gone = until_hash_differs(Duration::from_secs(5), 7, async |_| Ok(None))
+            .await
+            .unwrap();
+        assert!(!gone);
+    }
+
+    #[test]
+    fn the_frame_hash_follows_the_pixels() {
+        let mut a = image::RgbaImage::new(4, 4);
+        let b = a.clone();
+        assert_eq!(frame_hash(&a), frame_hash(&b));
+        a.put_pixel(2, 3, image::Rgba([1, 2, 3, 255]));
+        assert_ne!(frame_hash(&a), frame_hash(&b));
+        assert_ne!(
+            frame_hash(&image::RgbaImage::new(2, 8)),
+            frame_hash(&image::RgbaImage::new(8, 2))
+        );
     }
 }

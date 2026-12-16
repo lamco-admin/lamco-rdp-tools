@@ -37,6 +37,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     audio::{AudioCaptureBackend, AudioState},
+    cert::CertPolicy,
     clipboard::{ClipboardBackend, ClipboardState},
     gfx::HeadlessGfxHandler,
 };
@@ -442,6 +443,7 @@ fn build_connector(
 pub(crate) async fn connect_headless(
     dest: &Destination,
     connector_config: connector::Config,
+    cert_policy: &CertPolicy,
 ) -> Result<ConnectResult> {
     let addr = dest.addr_string();
 
@@ -499,9 +501,8 @@ pub(crate) async fn connect_headless(
     // Phase 2: TLS upgrade
     debug!("TLS upgrade");
     let (initial_stream, leftover) = framed.into_inner();
-    let (tls_stream, tls_cert) = ironrdp_tls::upgrade(initial_stream, &dest.name)
-        .await
-        .map_err(|e| connector::custom_err!("TLS upgrade", e))?;
+    let (tls_stream, tls_cert) =
+        crate::cert::upgrade_checked(initial_stream, &dest.name, cert_policy).await?;
 
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
 

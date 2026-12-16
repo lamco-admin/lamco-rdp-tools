@@ -31,6 +31,16 @@ one help and flag style, accept the same connection flags (`-s/--server`,
 command. Run `<tool> --help` for global flags and `<tool> help <command>` for
 any command's full detail.
 
+**Server certificates.** By default a session connection doesn't check the
+server's certificate, so self-signed test servers work with no flags, and a
+warning on stderr says so (set `RDPDO_NO_CERT_WARNING=1` to hide it).
+`--verify-cert` fails the connection unless the certificate chain verifies
+against the system trust roots and matches the host name. `--cert-sha256 <hex>`
+fails it unless the leaf certificate's SHA-256 fingerprint is the given value, as
+`rdpsee cert` prints it (colons and case don't matter). Both can be given
+together. They apply to commands that open a session, not to `rdpsee cert`,
+`id` or `scan`, which only inspect.
+
 ### rdpsee (observe)
 
 Inspect an RDP server without driving it. **Model:** one action per invocation,

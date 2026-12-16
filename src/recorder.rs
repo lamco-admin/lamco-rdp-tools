@@ -58,25 +58,6 @@ impl SessionRecorder {
         self.writer.flush()?;
         Ok(())
     }
-
-    /// Record a command with additional options.
-    pub(crate) fn record_with_opts(
-        &mut self,
-        cmd: &str,
-        args: &[&str],
-        opts: serde_json::Value,
-    ) -> Result<()> {
-        let event = RecordedEvent {
-            t: self.start.elapsed().as_millis() as u64,
-            cmd: cmd.to_owned(),
-            args: args.iter().map(|s| (*s).to_owned()).collect(),
-            opts: Some(opts),
-        };
-        serde_json::to_writer(&mut self.writer, &event)?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
-        Ok(())
-    }
 }
 
 /// A parsed recording ready for playback.

@@ -24,15 +24,6 @@ impl InputInjector {
         }
     }
 
-    /// Press and release a single scancode, returning the resulting events.
-    pub(crate) fn type_scancode(&mut self, scancode: u16) -> SmallVec<[FastPathInputEvent; 4]> {
-        let sc = Scancode::from_u16(scancode);
-        let mut events = SmallVec::new();
-        events.extend(self.db.apply([Operation::KeyPressed(sc)]));
-        events.extend(self.db.apply([Operation::KeyReleased(sc)]));
-        events
-    }
-
     /// Map ASCII text to scancode press/release sequences.
     /// Returns one batch of events per character.
     pub(crate) fn type_text(&mut self, text: &str) -> Vec<SmallVec<[FastPathInputEvent; 4]>> {

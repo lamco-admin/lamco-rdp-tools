@@ -18,7 +18,9 @@ use clap::Parser;
 use tracing::info;
 
 use crate::{
-    capture, cert, connection, fingerprint, help,
+    capture, cert,
+    cert::CertPolicy,
+    cli, connection, fingerprint, help,
     help::{Category, CommandDoc},
     probe, report,
     session::HeadlessSession,
@@ -39,7 +41,8 @@ struct Cli {
     #[arg(short, long)]
     user: Option<String>,
 
-    /// RDP password.
+    /// RDP password: `env:VAR`, `file:PATH`, or literal text. A literal shows in the process
+    /// list; `RDPDO_PASSWORD` is read when this is not given.
     #[arg(short, long)]
     password: Option<String>,
 
@@ -50,6 +53,20 @@ struct Cli {
     /// No authentication (for servers that allow anonymous connections).
     #[arg(long)]
     no_auth: bool,
+
+    /// Fail unless the server's certificate chain verifies against the system trust
+    /// roots. Without this or --cert-sha256, no certificate is checked.
+    #[arg(long)]
+    verify_cert: bool,
+
+    /// Fail unless the server's leaf certificate has this SHA-256 fingerprint (hex, with
+    /// or without colons). The value `rdpsee cert` prints.
+    #[arg(long, value_name = "HEX")]
+    cert_sha256: Option<String>,
+
+    /// Certificate checks built from the two options above at startup.
+    #[arg(skip)]
+    cert_policy: CertPolicy,
 
     /// Overall timeout in seconds.
     #[arg(long, default_value_t = 30)]
@@ -103,7 +120,7 @@ static COMMANDS: &[CommandDoc] = &[
             ),
             (
                 "--ci",
-                "Exit non-zero unless every target meets --expect (CI gating).",
+                "Exit non-zero unless every target meets --expect (CI gating). Requires --expect.",
             ),
             (
                 "--expect <caps>",
@@ -129,7 +146,7 @@ static COMMANDS: &[CommandDoc] = &[
                 Targets accept hostnames, host:port, and IPv4 CIDR ranges, probed \
                 concurrently (up to 256 at once) in input order. A single target prints a \
                 detail block; multiple targets print a compact sweep table; --json always \
-                emits the full array. With --ci, exits non-zero unless every target meets \
+                emits the full array. With --ci, which requires --expect, exits non-zero unless every target meets \
                 --expect.",
     },
     CommandDoc {
@@ -300,7 +317,21 @@ fn full_help() -> String {
 }
 
 pub async fn run_cli() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    match cli::connection_password(cli.password.as_deref()) {
+        Ok(password) => cli.password = password,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    }
+    match cert::CertPolicy::from_args(cli.verify_cert, cli.cert_sha256.as_deref()) {
+        Ok(policy) => cli.cert_policy = policy,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    }
 
     init_tracing(cli.verbose);
 
@@ -365,6 +396,13 @@ async fn scan_targets(cli: &Cli) -> Result<()> {
         bail!("rdpsee scan needs a target: `rdpsee scan <host|cidr>...` or `-s host`");
     }
 
+    // Refuse a gate that can never fail before spending time on the scan.
+    let expected = if cli.ci {
+        Some(probe::Expectations::for_ci(cli.expect.as_deref())?)
+    } else {
+        None
+    };
+
     let targets = probe::expand_targets(&specs)?;
     let timeout = Duration::from_secs(cli.timeout);
 
@@ -385,8 +423,7 @@ async fn scan_targets(cli: &Cli) -> Result<()> {
         }
     }
 
-    if cli.ci {
-        let expected = probe::Expectations::parse(cli.expect.as_deref().unwrap_or(""))?;
+    if let Some(expected) = expected {
         let failed: Vec<&str> = reports
             .iter()
             .filter(|report| !report.meets(&expected))
@@ -455,7 +492,8 @@ async fn shot_server(cli: &Cli) -> Result<()> {
 
     info!(destination = %dest.addr_string(), "Capturing");
 
-    let connect_result = connection::connect_headless(&dest, connector_config).await?;
+    let connect_result =
+        connection::connect_headless(&dest, connector_config, &cli.cert_policy).await?;
     let mut session = HeadlessSession::from_connect_result(connect_result);
     session.set_server_addr(&cli.server);
 
@@ -502,7 +540,8 @@ async fn report_server(cli: &Cli) -> Result<()> {
 
     info!(destination = %dest.addr_string(), "Inspecting");
 
-    let connect_result = connection::connect_headless(&dest, connector_config).await?;
+    let connect_result =
+        connection::connect_headless(&dest, connector_config, &cli.cert_policy).await?;
     let mut session = HeadlessSession::from_connect_result(connect_result);
     session.set_server_addr(&cli.server);
     let _ = session.wait_for_frame(Duration::from_secs(2)).await?;

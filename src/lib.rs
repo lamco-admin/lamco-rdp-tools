@@ -5,10 +5,6 @@
 //! authenticated session. Each tool is a thin binary that calls its app module's
 //! `run_cli()`.
 
-// Some report/session methods are part of the planned API but unused by one or
-// both binaries today.
-#![allow(dead_code)]
-
 mod audio;
 mod calibrate;
 mod capture;
@@ -31,6 +27,7 @@ mod recorder;
 mod report;
 mod script;
 mod session;
+mod workdir;
 
 pub mod rdpdo;
 pub mod rdpsee;

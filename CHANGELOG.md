@@ -7,6 +7,33 @@ both binaries (`rdpsee`, `rdpdo`) ship together.
 
 ## [Unreleased]
 
+## [1.6.0] (2026-12-16)
+
+This release acts on a code audit of the toolkit. Two commands now fail where they used to go on, on purpose: `rdpsee scan --ci` refuses to run without an expectation, and `rdpdo expectclick` fails where it used to click the middle of the screen. Connections still accept any server certificate by default, and a literal password on the command line still works, but both now print a warning. Scratch files moved to a private per-user directory.
+
+### Added
+
+- `--verify-cert` and `--cert-sha256` on `rdpdo` and `rdpsee`, for commands that open a session. `--verify-cert` fails the connection unless the server's certificate chain verifies against the system trust roots and matches the host name. `--cert-sha256` takes the fingerprint that `rdpsee cert` prints, with or without colons and in any case, and fails unless the server's leaf certificate has it. Both can be given together. The check runs right after the TLS handshake and before CredSSP, so credentials are never sent to a server that fails it. The default is unchanged, so a self-signed test server still works with no flags. When neither option is given, one short warning on stderr says the certificate wasn't checked and names both options; `RDPDO_NO_CERT_WARNING=1` hides it. `cert`, `id` and `scan` only inspect and aren't affected.
+- `RDPDO_PASSWORD`, read when no `-p` is given, and the `env:` and `file:` sources on `-p/--password`, which the unlock and login passwords already took. The password is resolved once at startup in both tools, so a `reconnect` in `rdpdo session` uses the resolved value.
+
+### Changed
+
+- `rdpsee scan --ci` with no `--expect`, or a blank one, now stops before probing with a usage error that tells you to pass `--expect`. With an empty expectation every target met it, including unreachable ones, so the gate could never fail.
+- `rdpdo expectclick` with a needle whose match has no `click_point` now stops with an error that names the needle and says to add a `click_point` to its JSON file. It used to click the middle of the screen, which in a live session can hit a control you didn't mean.
+- A literal password given on the command line, with `-p/--password` or as the positional unlock and login password, still works but prints one warning on stderr, because it shows in the process list. The warning names the safe forms.
+- `rdpdo monitor list` now says where its layout comes from. The JSON has a `source` field (`requested-layout` or `frame-size`), a `server_reported` field that is always `false`, and a note, because the server never sends its monitor layout to the client and the old output read as if it did. The `monitors` array is unchanged.
+- The `measure` label and the `checksum` region are built into JSON with `serde_json`, so a label with a quote, a backslash or a newline gives valid output. The fields are the same, the keys come out in alphabetical order, and the score still has four decimals.
+
+### Fixed
+
+- `rdpdo wait-change` returned as soon as any graphics frame arrived, so a redraw of the same picture satisfied it and a script waiting for a visible response could pass wrongly. It now hashes the screen when it starts and after each frame, and returns only when the hash differs. The timeout and disconnect cases still return false.
+- Failure screenshots, baseline and diff images, the calibration page and the clipboard staging directory used fixed names under `/tmp`, where another local user could pre-create or link those names, and which don't exist on Windows. They now go to `$XDG_RUNTIME_DIR/rdpdo` when that is set, otherwise to `rdpdo-<user>` in the platform temp directory. On Unix that directory is created with mode 0700, and an existing one is refused if it is a symlink, open to other users or owned by someone else. The calibration page is saved on the remote host by a command typed into the session, and that command now makes a private directory there by the same rule.
+
+### Internal
+
+- CI runs `cargo test --release` on Linux, Windows and macOS. A first run hung the Windows job, so the live `openssl` tests skip on Windows, and every job now stops after 30 minutes.
+- The blanket `allow(dead_code)` in `lib.rs`, which contradicted the `allow_attributes` deny setting, is gone, together with the dead code it was covering: `calibrate::apply_correction`, `InputInjector::type_scancode`, `HeadlessSession::send_key`, `HeadlessSession::time_since_last_frame`, `SessionRecorder::record_with_opts`, `provision::list_builtin_profiles`, `script::parse_script`, and the never-read `AudioState::ready` and `ReceivedFileInfo::size` fields.
+
 ## [1.5.1] (2026-12-09)
 
 ### Fixed

@@ -15,10 +15,11 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::{
-    audio, calibrate, capture, cli,
+    audio, calibrate, capture, cert, cli,
     cli::{Cli, Command},
     connection, coords, help, matching, needle, pixel, provision, recorder, report, script,
     session::HeadlessSession,
+    workdir,
 };
 
 /// Global JSON output mode flag, set once at startup from --json.
@@ -32,7 +33,21 @@ fn cli_json_mode() -> bool {
 static FAIL_CAPTURE_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub async fn run_cli() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    match cli::connection_password(cli.password.as_deref()) {
+        Ok(password) => cli.password = password,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(EXIT_FAILURE);
+        }
+    }
+    match cert::CertPolicy::from_args(cli.verify_cert, cli.cert_sha256.as_deref()) {
+        Ok(policy) => cli.cert_policy = policy,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(EXIT_FAILURE);
+        }
+    }
 
     init_tracing(cli.verbose);
 
@@ -124,11 +139,99 @@ fn disconnect_error(last_ran: Option<&str>, not_run: usize) -> anyhow::Error {
     )
 }
 
+/// The `monitor list` report. The server never sends its monitor layout to the
+/// client, so this says where the numbers come from rather than presenting
+/// them as the server's own.
+fn monitor_list_json(requested: &[(u32, u32)], frame: (u16, u16)) -> serde_json::Value {
+    let (source, note, monitors) = if requested.is_empty() {
+        (
+            "frame-size",
+            "No layout was requested this session. This is one monitor sized to the \
+             desktop the server is sending; the server's own monitor layout isn't known.",
+            vec![serde_json::json!({
+                "id": 1,
+                "primary": true,
+                "left": 0,
+                "top": 0,
+                "width": frame.0,
+                "height": frame.1,
+            })],
+        )
+    } else {
+        let mut left = 0u32;
+        let monitors = requested
+            .iter()
+            .enumerate()
+            .map(|(index, &(width, height))| {
+                let entry = serde_json::json!({
+                    "id": index + 1,
+                    "primary": index == 0,
+                    "left": left,
+                    "top": 0,
+                    "width": width,
+                    "height": height,
+                });
+                left += width;
+                entry
+            })
+            .collect();
+        (
+            "requested-layout",
+            "This is the layout this client last asked for with `monitor set`, tiled left \
+             to right. The server's own monitor layout isn't known, and it may have \
+             changed or refused the request.",
+            monitors,
+        )
+    };
+    serde_json::json!({
+        "source": source,
+        "server_reported": false,
+        "note": note,
+        "monitors": monitors,
+    })
+}
+
+/// Where `expectclick` clicks for a matched needle. A needle with no click point
+/// is an error: guessing, such as the middle of the screen, can hit an unrelated
+/// control in a live session.
+fn needle_click_point(click_point: Option<(u32, u32)>, needle_name: &str) -> Result<(u32, u32)> {
+    click_point.ok_or_else(|| {
+        anyhow::anyhow!(
+            "expectclick: needle '{needle_name}' matched but has no click_point to click. \
+             Add a click_point to its JSON file."
+        )
+    })
+}
+
+/// The `measure` result line. Built with `serde_json` so a user-supplied label
+/// with a quote, backslash or control character still gives valid JSON.
+fn measure_json(label: &str, elapsed_ms: u128, score: Option<f32>) -> String {
+    let mut json = serde_json::json!({
+        "label": label,
+        "elapsed_ms": u64::try_from(elapsed_ms).unwrap_or(u64::MAX),
+        "matched": score.is_some(),
+    });
+    if let Some(score) = score {
+        json["score"] = serde_json::json!((f64::from(score) * 1e4).round() / 1e4);
+    }
+    json.to_string()
+}
+
+/// The `checksum` result line, with the region text escaped.
+fn checksum_json(crc: u32, region: &str) -> String {
+    serde_json::json!({ "checksum": format!("{crc:08x}"), "region": region }).to_string()
+}
+
 /// Counter for failure diagnostic screenshots.
 static FAIL_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn next_fail_id() -> u32 {
     FAIL_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Path of a scratch output file, as text for messages and `save`.
+fn scratch_path(name: &str) -> String {
+    workdir::scratch_file(name).display().to_string()
 }
 
 /// Runs the chain and returns how many `soft` commands failed in it.
@@ -168,7 +271,8 @@ async fn run(cli: &Cli, clock_paused: &watch::Sender<bool>) -> Result<usize> {
 
     info!(destination = %dest.addr_string(), "Connecting");
 
-    let connect_result = connection::connect_headless(&dest, connector_config).await?;
+    let connect_result =
+        connection::connect_headless(&dest, connector_config, &cli.cert_policy).await?;
     let mut session = HeadlessSession::from_connect_result(connect_result);
     session.set_server_addr(&cli.server);
 
@@ -916,7 +1020,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let screen = session.current_frame();
-                    let fail_path = format!("/tmp/rdpdo-fail-{:03}.png", next_fail_id());
+                    let fail_path = scratch_path(&format!("rdpdo-fail-{:03}.png", next_fail_id()));
                     let _ = screen.save(&fail_path);
                     eprintln!(
                         "FAIL: best match {best_score:.4} after {frame_num} frames, saved {fail_path}"
@@ -993,7 +1097,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let screen = session.current_frame();
-                    let fail_path = format!("/tmp/rdpdo-fail-{:03}.png", next_fail_id());
+                    let fail_path = scratch_path(&format!("rdpdo-fail-{:03}.png", next_fail_id()));
                     let _ = screen.save(&fail_path);
                     eprintln!(
                         "FAIL: best match {best_score:.4} after {frame_num} frames, saved {fail_path}"
@@ -1075,7 +1179,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let screen = session.current_frame();
-                    let fail_path = format!("/tmp/rdpdo-fail-{:03}.png", next_fail_id());
+                    let fail_path = scratch_path(&format!("rdpdo-fail-{:03}.png", next_fail_id()));
                     let _ = screen.save(&fail_path);
                     eprintln!(
                         "FAIL: best match {best_score:.4} after {frame_num} frames, saved {fail_path}"
@@ -1090,12 +1194,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 // Needle set mode
                 if let Some(ref ndls) = needles {
                     if let Some(result) = needle::match_needle_set(&screen, ndls) {
-                        // Use needle's click_point or center of first match area
-                        let (cx, cy) = result.click_point.unwrap_or_else(|| {
-                            // Default: center of screen (not great but safe fallback)
-                            let (w, h) = screen.dimensions();
-                            (w / 2, h / 2)
-                        });
+                        let (cx, cy) = needle_click_point(result.click_point, &result.needle_name)?;
                         info!(
                             needle = result.needle_name,
                             score = result.score,
@@ -1181,7 +1280,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
 
                 if timed_out {
                     let screen = session.current_frame();
-                    let fail_path = format!("/tmp/rdpdo-fail-{:03}.png", next_fail_id());
+                    let fail_path = scratch_path(&format!("rdpdo-fail-{:03}.png", next_fail_id()));
                     let _ = screen.save(&fail_path);
                     eprintln!(
                         "FAIL: best match {best_score:.4} after {press_count} presses, saved {fail_path}"
@@ -1193,7 +1292,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                     && press_count >= *max
                 {
                     let screen = session.current_frame();
-                    let fail_path = format!("/tmp/rdpdo-fail-{:03}.png", next_fail_id());
+                    let fail_path = scratch_path(&format!("rdpdo-fail-{:03}.png", next_fail_id()));
                     let _ = screen.save(&fail_path);
                     eprintln!(
                         "FAIL: best match {best_score:.4} after {press_count}/{max} presses, saved {fail_path}"
@@ -1263,7 +1362,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let screen = session.current_frame();
-                    let fail_path = format!("/tmp/rdpdo-fail-{:03}.png", next_fail_id());
+                    let fail_path = scratch_path(&format!("rdpdo-fail-{:03}.png", next_fail_id()));
                     let _ = screen.save(&fail_path);
                     eprintln!(
                         "FAIL: best match {best_score:.4} after {frame_num} frames, saved {fail_path}"
@@ -1325,7 +1424,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
             verify,
         } => {
             info!(compositor, "Unlocking screen");
-            let resolved_password = cli::resolve_password(password)?;
+            let resolved_password = cli::command_password(password)?;
             let profile_cmds =
                 provision::unlock_commands(compositor, &resolved_password, profile.as_deref())?;
             run_profile(session, &profile_cmds, verify.then_some(Verified::Unlock)).await?;
@@ -1339,7 +1438,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
             verify,
         } => {
             info!(username, profile_name, "Logging in");
-            let resolved_password = cli::resolve_password(password)?;
+            let resolved_password = cli::command_password(password)?;
             let profile_cmds = provision::login_commands(
                 profile_name,
                 username,
@@ -1369,7 +1468,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
             let frame = session.current_frame();
             let crc = region_crc32(&frame, rx, ry, rw, rh);
             if cli_json_mode() {
-                println!("{{\"checksum\":\"{crc:08x}\",\"region\":\"{region_str}\"}}");
+                println!("{}", checksum_json(crc, region_str));
             } else {
                 println!("{crc:08x}");
             }
@@ -1611,7 +1710,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 println!("PASS: {score:.4} >= {tolerance} (baseline: {name})");
             } else {
                 let diff_img = matching::diff_images(&screen, &reference);
-                let diff_path = format!("/tmp/rdpdo-baseline-diff-{name}.png");
+                let diff_path = scratch_path(&format!("rdpdo-baseline-diff-{name}.png"));
                 let _ = diff_img.save(&diff_path);
                 eprintln!(
                     "FAIL: {score:.4} < {tolerance} (baseline: {name}), diff saved to {diff_path}"
@@ -1621,39 +1720,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
         }
         Command::Monitor(action) => match action {
             cli::MonitorAction::List => {
-                let requested = session.monitor_layout();
-                let monitors = if requested.is_empty() {
-                    // No explicit layout requested this session: single implicit
-                    // primary monitor matching the current composited frame.
-                    let (width, height) = session.image_dimensions();
-                    vec![serde_json::json!({
-                        "id": 1,
-                        "primary": true,
-                        "left": 0,
-                        "top": 0,
-                        "width": width,
-                        "height": height,
-                    })]
-                } else {
-                    let mut left = 0u32;
-                    requested
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &(width, height))| {
-                            let entry = serde_json::json!({
-                                "id": index + 1,
-                                "primary": index == 0,
-                                "left": left,
-                                "top": 0,
-                                "width": width,
-                                "height": height,
-                            });
-                            left += width;
-                            entry
-                        })
-                        .collect()
-                };
-                let json = serde_json::json!({ "monitors": monitors });
+                let json = monitor_list_json(session.monitor_layout(), session.image_dimensions());
                 println!("{}", serde_json::to_string_pretty(&json)?);
             }
             cli::MonitorAction::Set { monitors } => {
@@ -1905,9 +1972,8 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                         let label_str = label.as_deref().unwrap_or(&result.needle_name);
                         if cli_json_mode() {
                             println!(
-                                "{{\"label\":\"{label_str}\",\"elapsed_ms\":{},\"matched\":true,\"score\":{:.4}}}",
-                                elapsed.as_millis(),
-                                result.score
+                                "{}",
+                                measure_json(label_str, elapsed.as_millis(), Some(result.score))
                             );
                         } else {
                             println!(
@@ -1929,9 +1995,8 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                         let label_str = label.as_deref().unwrap_or(template);
                         if cli_json_mode() {
                             println!(
-                                "{{\"label\":\"{label_str}\",\"elapsed_ms\":{},\"matched\":true,\"score\":{:.4}}}",
-                                elapsed.as_millis(),
-                                result.score
+                                "{}",
+                                measure_json(label_str, elapsed.as_millis(), Some(result.score))
                             );
                         } else {
                             println!(
@@ -1953,10 +2018,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
                 let elapsed = start.elapsed();
                 let label_str = label.as_deref().unwrap_or("measure");
                 if cli_json_mode() {
-                    println!(
-                        "{{\"label\":\"{label_str}\",\"elapsed_ms\":{},\"matched\":false}}",
-                        elapsed.as_millis()
-                    );
+                    println!("{}", measure_json(label_str, elapsed.as_millis(), None));
                 }
                 bail!("measure timeout: no match within {timeout_secs}s");
             }
@@ -2155,7 +2217,8 @@ fn dispatch_offline(cmd: &Command) -> Result<()> {
                 if score < norm_t {
                     if output.is_none() {
                         let diff_img = matching::diff_images(&a, &b);
-                        let diff_path = format!("/tmp/rdpdo-diff-{:03}.png", next_fail_id());
+                        let diff_path =
+                            scratch_path(&format!("rdpdo-diff-{:03}.png", next_fail_id()));
                         let _ = diff_img.save(&diff_path);
                         eprintln!(
                             "FAIL: correlation {score:.4} < threshold {norm_t}, diff saved to {diff_path}"
@@ -2673,7 +2736,7 @@ async fn run_repl_line(
         }
         ReplInput::Command(line) => {
             let expanded = substitute_repl_vars(line, variables);
-            repl_dispatch_line(session, &expanded, variables).await;
+            repl_dispatch_line(session, &expanded).await;
         }
     }
     ReplFlow::Continue
@@ -2710,7 +2773,7 @@ async fn reconnect_session(
     );
     let connected = tokio::time::timeout(
         RECONNECT_TIMEOUT,
-        connection::connect_headless(dest, connector_config),
+        connection::connect_headless(dest, connector_config, &cli.cert_policy),
     )
     .await;
     let result = match connected {
@@ -2986,11 +3049,7 @@ fn substitute_repl_vars(
 }
 
 /// Dispatch a single REPL input line (shared by interactive and piped modes).
-async fn repl_dispatch_line(
-    session: &mut HeadlessSession,
-    line: &str,
-    _variables: &mut std::collections::HashMap<String, String>,
-) {
+async fn repl_dispatch_line(session: &mut HeadlessSession, line: &str) {
     let tokens = script::tokenize_line(line);
     if tokens.is_empty() {
         return;
@@ -3326,5 +3385,61 @@ mod tests {
             .map(String::from)
             .collect();
         assert!(cli::parse_commands(&tokens).is_ok());
+    }
+
+    #[test]
+    fn monitor_list_says_a_requested_layout_is_not_the_servers() {
+        let json = monitor_list_json(&[(1280, 800), (1024, 768)], (2304, 800));
+        assert_eq!(json["source"], "requested-layout");
+        assert_eq!(json["server_reported"], false);
+        assert!(json["note"].as_str().unwrap().contains("last asked for"));
+        assert_eq!(json["monitors"][1]["left"], 1280);
+        assert_eq!(json["monitors"][0]["primary"], true);
+    }
+
+    #[test]
+    fn monitor_list_without_a_request_is_labeled_as_the_frame_size() {
+        let json = monitor_list_json(&[], (1920, 1080));
+        assert_eq!(json["source"], "frame-size");
+        assert_eq!(json["server_reported"], false);
+        assert_eq!(json["monitors"][0]["width"], 1920);
+        assert_eq!(json["monitors"][0]["height"], 1080);
+    }
+
+    #[test]
+    fn a_matched_needle_without_a_click_point_is_an_error_not_the_screen_center() {
+        let err = needle_click_point(None, "ok-button")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ok-button"), "{err}");
+        assert!(err.contains("click_point"), "{err}");
+    }
+
+    #[test]
+    fn a_needle_click_point_is_used_as_given() {
+        assert_eq!(needle_click_point(Some((40, 50)), "n").unwrap(), (40, 50));
+    }
+
+    #[test]
+    fn a_measure_label_with_quotes_still_gives_valid_json() {
+        let label = "say \"hi\" \\ and\nbye";
+        let line = measure_json(label, 1500, Some(0.95123));
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["label"], label);
+        assert_eq!(parsed["elapsed_ms"], 1500);
+        assert_eq!(parsed["matched"], true);
+        assert_eq!(parsed["score"], 0.9512);
+
+        let miss: serde_json::Value = serde_json::from_str(&measure_json(label, 20, None)).unwrap();
+        assert_eq!(miss["matched"], false);
+        assert!(miss.get("score").is_none());
+    }
+
+    #[test]
+    fn a_checksum_region_is_escaped() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&checksum_json(0xabc, "1,2\"x")).unwrap();
+        assert_eq!(parsed["checksum"], "00000abc");
+        assert_eq!(parsed["region"], "1,2\"x");
     }
 }

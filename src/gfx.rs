@@ -121,7 +121,9 @@ struct CachedTile {
 /// `RemoteFX`, `RemoteFX` Progressive, `ClearCodec`, Planar, Alpha) and delivers RGBA via
 /// `on_bitmap_updated`. This handler handles `SolidFill`, `SurfaceToSurface` and the
 /// bitmap cache commands, which upstream applies only to its own compositor and passes
-/// on as raw PDU callbacks.
+/// on as raw PDU callbacks. AVC444 isn't decoded: this client never advertises V10, and
+/// an AVC444 update that does arrive reaches `on_unhandled_pdu`, which warns and paints
+/// nothing.
 pub(crate) struct HeadlessGfxHandler {
     framebuffer: Arc<Mutex<Framebuffer>>,
     surfaces: BTreeMap<u16, SurfaceBuffer>,

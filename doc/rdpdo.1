@@ -34,6 +34,12 @@ Disable NLA/CredSSP; use TLS-only authentication.
 .B \-\-no\-auth
 Skip authentication entirely (for servers running with \-\-no-auth).
 .TP
+.B \-\-verify\-cert
+Fail unless the server's certificate chain verifies against the system trust roots (and matches the host name). Without this option or \fB\-\-cert\-sha256\fR the certificate is not checked, so self-signed test servers work with no flags.
+.TP
+.BI \-\-cert\-sha256 " HEX"
+Fail unless the server's leaf certificate has this SHA-256 fingerprint, as printed by \fBrdpsee cert\fR. Colons, dashes and case are ignored. Can be combined with \fB\-\-verify\-cert\fR.
+.TP
 .BI \-\-timeout " SECONDS"
 Overall timeout (default: 30). The clock stands still while \fBsession\fR reads commands, so a held session isn't cut off.
 .TP
@@ -379,6 +385,12 @@ rdpdo diff before.png after.png 0.99 \\
 .TP
 .B RDPDO_*
 Environment variables referenced in scripts via {env:VARNAME}.
+.TP
+.B RDPDO_PASSWORD
+Connection password used when no \fB\-p\fR is given. Keeps the password out of the process list.
+.TP
+.B RDPDO_NO_CERT_WARNING
+Set to \fB1\fR to hide the warning printed when neither \fB\-\-verify\-cert\fR nor \fB\-\-cert\-sha256\fR is given.
 .SH FILES
 .TP
 .I ~/.config/rdpdo/calibration/

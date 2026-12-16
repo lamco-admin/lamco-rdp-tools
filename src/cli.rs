@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 use clap::Parser;
 
+use crate::cert::CertPolicy;
+
 /// Visual diff output mode.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum DiffMode {
@@ -38,7 +40,8 @@ pub(crate) struct Cli {
     #[arg(short, long)]
     pub user: Option<String>,
 
-    /// RDP password
+    /// RDP password: `env:VAR`, `file:PATH`, or literal text. A literal shows in the process
+    /// list; `RDPDO_PASSWORD` is read when this is not given.
     #[arg(short, long)]
     pub password: Option<String>,
 
@@ -49,6 +52,20 @@ pub(crate) struct Cli {
     /// No authentication (for servers with --no-auth)
     #[arg(long)]
     pub no_auth: bool,
+
+    /// Fail unless the server's certificate chain verifies against the system trust
+    /// roots. Without this or --cert-sha256, no certificate is checked.
+    #[arg(long)]
+    pub verify_cert: bool,
+
+    /// Fail unless the server's leaf certificate has this SHA-256 fingerprint (hex, with
+    /// or without colons). The value `rdpsee cert` prints.
+    #[arg(long, value_name = "HEX")]
+    pub cert_sha256: Option<String>,
+
+    /// Certificate checks built from the two options above at startup.
+    #[arg(skip)]
+    pub cert_policy: CertPolicy,
 
     /// Overall timeout in seconds. The clock stands still while `session` reads commands
     #[arg(long, default_value_t = 30)]
@@ -1155,6 +1172,56 @@ fn normalize_tolerance(t: f32) -> f32 {
     if t > 1.0 { t / 100.0 } else { t }
 }
 
+/// Environment variable read when no `-p/--password` is given.
+const PASSWORD_ENV: &str = "RDPDO_PASSWORD";
+
+/// True when `source` is the password itself rather than an `env:` or `file:` reference.
+fn is_literal_password(source: &str) -> bool {
+    !source.starts_with("env:") && !source.starts_with("file:")
+}
+
+fn literal_password_warning() -> String {
+    format!(
+        "warning: a literal password on the command line shows in the process list. \
+         Use env:VAR or file:PATH instead, or set {PASSWORD_ENV}."
+    )
+}
+
+/// Print the literal-password warning, once per process.
+fn warn_literal_password() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| eprintln!("{}", literal_password_warning()));
+}
+
+/// Pick the connection password from `-p/--password` or, failing that, `env_value`
+/// (`RDPDO_PASSWORD`). The flag takes `env:` and `file:` sources like the unlock and
+/// login passwords do. The bool says the password was typed out as a literal.
+fn pick_password(flag: Option<&str>, env_value: Option<String>) -> Result<(Option<String>, bool)> {
+    match flag {
+        Some(source) => Ok((Some(resolve_password(source)?), is_literal_password(source))),
+        None => Ok((env_value.filter(|v| !v.is_empty()), false)),
+    }
+}
+
+/// Resolve the `-p/--password` flag, falling back to `RDPDO_PASSWORD`. Warns once on
+/// stderr when the password was given as a literal.
+pub(crate) fn connection_password(flag: Option<&str>) -> Result<Option<String>> {
+    let (password, literal) = pick_password(flag, std::env::var(PASSWORD_ENV).ok())?;
+    if literal {
+        warn_literal_password();
+    }
+    Ok(password)
+}
+
+/// Resolve the password of `unlock` or `login`: `env:VAR_NAME`, `file:/path`, or
+/// literal text. Warns once on stderr for a literal.
+pub(crate) fn command_password(source: &str) -> Result<String> {
+    if is_literal_password(source) {
+        warn_literal_password();
+    }
+    resolve_password(source)
+}
+
 /// Resolve a password source: `env:VAR_NAME`, `file:/path`, or literal text.
 pub(crate) fn resolve_password(source: &str) -> Result<String> {
     if let Some(var_name) = source.strip_prefix("env:") {
@@ -1218,4 +1285,54 @@ pub(crate) fn parse_resize(spec: &str) -> Result<(u32, u32)> {
 /// side-by-side monitors, or plain "1920x1080" for one).
 pub(crate) fn parse_monitor_layout(spec: &str) -> Result<Vec<(u32, u32)>> {
     spec.split('+').map(parse_resize).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_password_takes_env_and_file_sources() {
+        assert!(!is_literal_password("env:RDP_PASSWORD"));
+        assert!(!is_literal_password("file:/run/secrets/pass"));
+        assert!(is_literal_password("s3cret"));
+
+        let dir = std::env::temp_dir().join(format!("rdpdo-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pass");
+        std::fs::write(&file, "from-file\n").unwrap();
+        let source = format!("file:{}", file.display());
+        let (password, literal) = pick_password(Some(&source), None).unwrap();
+        assert_eq!(password.as_deref(), Some("from-file"));
+        assert!(!literal);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn literal_flag_password_is_reported_as_literal() {
+        let (password, literal) =
+            pick_password(Some("s3cret"), Some("ignored".to_owned())).unwrap();
+        assert_eq!(password.as_deref(), Some("s3cret"));
+        assert!(literal);
+    }
+
+    #[test]
+    fn environment_variable_is_used_when_no_flag_is_given() {
+        let (password, literal) = pick_password(None, Some("from-env".to_owned())).unwrap();
+        assert_eq!(password.as_deref(), Some("from-env"));
+        assert!(!literal);
+        assert_eq!(pick_password(None, None).unwrap(), (None, false));
+        assert_eq!(
+            pick_password(None, Some(String::new())).unwrap(),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn warning_names_the_safe_forms() {
+        let text = literal_password_warning();
+        for safe in ["env:", "file:", "RDPDO_PASSWORD"] {
+            assert!(text.contains(safe), "{text}");
+        }
+    }
 }

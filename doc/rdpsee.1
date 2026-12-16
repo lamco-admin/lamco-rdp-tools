@@ -40,6 +40,12 @@ Disable NLA/CredSSP; use TLS-only.
 .B \-\-no\-auth
 Skip authentication entirely (for servers that allow anonymous connections).
 .TP
+.B \-\-verify\-cert
+Fail unless the server's certificate chain verifies against the system trust roots (and matches the host name). Without this option or \fB\-\-cert\-sha256\fR the certificate is not checked, so self-signed test servers work with no flags.
+.TP
+.BI \-\-cert\-sha256 " HEX"
+Fail unless the server's leaf certificate has this SHA-256 fingerprint, as printed by \fBrdpsee cert\fR. Colons, dashes and case are ignored. Can be combined with \fB\-\-verify\-cert\fR.
+.TP
 .BI \-\-timeout " SECONDS"
 Overall timeout (default: 30).
 .TP
@@ -151,6 +157,13 @@ host \fRor\fP host:3389
 .TP
 .B IPv4 CIDR
 10.0.0.0/24 (\fBscan\fP only, /16 to /32)
+.SH ENVIRONMENT
+.TP
+.B RDPDO_PASSWORD
+Connection password used when no \fB\-p\fR is given.
+.TP
+.B RDPDO_NO_CERT_WARNING
+Set to \fB1\fR to hide the warning printed when a session command runs without \fB\-\-verify\-cert\fR or \fB\-\-cert\-sha256\fR.
 .SH EXIT STATUS
 .TP
 .B 0
