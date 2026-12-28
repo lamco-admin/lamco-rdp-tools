@@ -1,6 +1,6 @@
 .\" rdpdo - RDP automation tool
 .\" Generated from help.rs command documentation
-.TH RDPDO 1 "June 2026" "rdpdo 1.1.0" "User Commands"
+.TH RDPDO 1 "December 2026" "rdpdo 1.7.0" "User Commands"
 .SH NAME
 rdpdo \- headless RDP automation and visual testing tool
 .SH SYNOPSIS
@@ -26,7 +26,7 @@ Not required for offline commands (diff, convert, audio-verify, help).
 RDP username.
 .TP
 .BI \-p " PASS" "\fR,\fP \-\-password " PASS
-RDP password.
+RDP password, as \fBenv:\fIVARIABLE\fR or \fBfile:\fIPATH\fR. Written out here it shows in the process list, and a warning says so. Without this option \fBRDPDO_PASSWORD\fR is read.
 .TP
 .B \-\-no\-nla
 Disable NLA/CredSSP; use TLS-only authentication.
@@ -35,10 +35,16 @@ Disable NLA/CredSSP; use TLS-only authentication.
 Skip authentication entirely (for servers running with \-\-no-auth).
 .TP
 .B \-\-verify\-cert
-Fail unless the server's certificate chain verifies against the system trust roots (and matches the host name). Without this option or \fB\-\-cert\-sha256\fR the certificate is not checked, so self-signed test servers work with no flags.
+Fail unless the server's certificate chain verifies against the system trust roots (and matches the host name). Without a certificate option, the server has to show the certificate it showed before, see \fBSERVER CERTIFICATES\fR.
 .TP
 .BI \-\-cert\-sha256 " HEX"
 Fail unless the server's leaf certificate has this SHA-256 fingerprint, as printed by \fBrdpsee cert\fR. Colons, dashes and case are ignored. Can be combined with \fB\-\-verify\-cert\fR.
+.TP
+.B \-\-accept\-changed\-cert
+Accept a certificate that differs from the one the server showed before, and remember it in its place. For a server that was installed again.
+.TP
+.B \-\-no\-cert\-check
+Check no certificate and remember none, for test servers that are replaced all the time. Anyone in between can then read the password.
 .TP
 .BI \-\-timeout " SECONDS"
 Overall timeout (default: 30). The clock stands still while \fBsession\fR reads commands, so a held session isn't cut off.
@@ -281,6 +287,16 @@ Print connection info as JSON.
 .B perf
 Print performance metrics as JSON (FPS, latency, bandwidth).
 .TP
+.B codec-info
+Print as JSON which codecs painted what: frames and mixed frames, per-codec regions, pixels, approximate
+wire bytes and decode time, and the share of the screen each codec last painted.
+Set RDPDO_GFX_TRACE to a file to also write one JSON line per painted region and per frame.
+Set RDPDO_GFX_PICTURES to a file to record the decoded picture after every frame.
+.TP
+.BI compare-pictures " SOURCE CLIENT " "[\-\-trace " FILE "] [\-\-tolerance " N ]
+Offline. Compare the pictures a client decoded (an RDPDO_GFX_PICTURES recording) with the
+pictures the server captured, frame by frame, and print the differences as JSON.
+.TP
 .BI pause " SECONDS"
 Pause for N seconds (supports fractions). Processes server PDUs during wait.
 Aliases: sleep, wait.
@@ -381,16 +397,26 @@ Offline image comparison with exclusion zones:
 rdpdo diff before.png after.png 0.99 \\
   --output diff.png --exclude 0,0,200x30
 .RE
+.SH SERVER CERTIFICATES
+RDP servers mostly sign their own certificate, so it is treated as SSH treats host keys. The first time a server is connected to, its certificate is remembered in
+.I ~/.config/rdpdo/known_certificates
+(on Windows below %APPDATA%). From then on the server has to show the same one, and prove that it holds the key to it, before a password is sent. If the certificate has changed, the connection is refused.
 .SH ENVIRONMENT
+.TP
+.B RDPDO_NO_CERT_CHECK=1
+The same as \fB\-\-no\-cert\-check\fR.
+.TP
+.BI RDPDO_KNOWN_CERTIFICATES= FILE
+Remember the servers' certificates in FILE.
+.TP
+.B RDPDO_NO_CERT_WARNING=1
+Hide the notes about certificates.
 .TP
 .B RDPDO_*
 Environment variables referenced in scripts via {env:VARNAME}.
 .TP
 .B RDPDO_PASSWORD
 Connection password used when no \fB\-p\fR is given. Keeps the password out of the process list.
-.TP
-.B RDPDO_NO_CERT_WARNING
-Set to \fB1\fR to hide the warning printed when neither \fB\-\-verify\-cert\fR nor \fB\-\-cert\-sha256\fR is given.
 .SH FILES
 .TP
 .I ~/.config/rdpdo/calibration/

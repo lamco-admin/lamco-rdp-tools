@@ -10,23 +10,36 @@
 //! the active TLS backend can introspect them; the `rustls` backend this crate uses
 //! reports both.
 
-use std::{fmt::Write as _, time::Duration};
+use std::{fmt::Write as _, sync::Arc, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use ironrdp_pdu::nego::{ConnectionConfirm, ResponseFlags, SecurityProtocol};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
     net::TcpStream,
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        self, DigitallySignedStruct, SignatureScheme,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::WebPkiSupportedAlgorithms,
+        pki_types::{CertificateDer, ServerName, UnixTime},
+    },
 };
 use x509_cert::{
     Certificate,
-    der::Encode as _,
+    der::{Decode as _, Encode as _},
     ext::pkix::{SubjectAltName, name::GeneralName},
 };
 
-use crate::{connection::Destination, probe};
+use crate::{
+    connection::Destination,
+    known_certs::{Fingerprint, KnownCertificates},
+    probe,
+};
 
 /// A server's TLS certificate, as reported by `rdpsee cert`.
 #[derive(Debug, Serialize)]
@@ -131,65 +144,228 @@ pub(crate) async fn connect_tls(dest: &Destination, timeout: Duration) -> Result
     })
 }
 
-/// How strictly a session connection checks the server's certificate.
-///
-/// The default checks nothing, so self-signed test servers keep working with no
-/// flags. `--verify-cert` and `--cert-sha256` each add a requirement, and both
-/// can be given together.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CertPolicy {
-    verify_chain: bool,
-    pin_sha256: Option<[u8; 32]>,
+/// How a session connection checks the server's certificate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Check {
+    /// It has to be the one the server showed before. The first one is remembered.
+    #[default]
+    Known,
+    /// The same, but a changed one replaces what was remembered.
+    KnownOrChanged,
+    /// The chain has to verify, or the fingerprint to match, or both.
+    Required {
+        verify_chain: bool,
+        pin_sha256: Option<Fingerprint>,
+    },
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CertPolicy(Check);
+
+/// Environment variable that does what `--no-cert-check` does.
+const NO_CERT_CHECK_ENV: &str = "RDPDO_NO_CERT_CHECK";
+/// Environment variable that hides the notes about certificates.
+const NO_CERT_WARNING_ENV: &str = "RDPDO_NO_CERT_WARNING";
+
+fn is_set(variable: &str) -> bool {
+    std::env::var(variable).is_ok_and(|value| value == "1")
 }
 
 impl CertPolicy {
-    /// Build the policy from the `--verify-cert` and `--cert-sha256` options.
-    pub(crate) fn from_args(verify_chain: bool, pin: Option<&str>) -> Result<Self> {
-        Ok(Self {
+    /// Build the policy from the certificate options and `RDPDO_NO_CERT_CHECK`.
+    pub(crate) fn from_args(
+        verify_chain: bool,
+        pin: Option<&str>,
+        accept_changed: bool,
+        no_check: bool,
+    ) -> Result<Self> {
+        Self::choose(
             verify_chain,
-            pin_sha256: pin.map(parse_sha256).transpose()?,
-        })
+            pin,
+            accept_changed,
+            no_check,
+            is_set(NO_CERT_CHECK_ENV),
+        )
     }
 
-    fn checks_nothing(&self) -> bool {
-        !self.verify_chain && self.pin_sha256.is_none()
-    }
-
-    /// Fail unless the leaf certificate matches the pinned fingerprint, if one was given.
-    fn check_pin(&self, certificate: &Certificate) -> Result<()> {
-        let Some(expected) = self.pin_sha256 else {
-            return Ok(());
-        };
-        let actual = sha256_of(certificate)?;
-        if actual == expected {
-            Ok(())
-        } else {
+    /// An option on the command line wins over the environment.
+    #[expect(clippy::fn_params_excessive_bools, reason = "one for each option")]
+    fn choose(
+        verify_chain: bool,
+        pin: Option<&str>,
+        accept_changed: bool,
+        no_check: bool,
+        no_check_env: bool,
+    ) -> Result<Self> {
+        let required = verify_chain || pin.is_some();
+        if usize::from(required) + usize::from(accept_changed) + usize::from(no_check) > 1 {
             bail!(
-                "server certificate does not match --cert-sha256 (expected {}, server presented {})",
-                hex_lower(&expected),
-                hex_lower(&actual)
-            )
+                "--accept-changed-cert and --no-cert-check each go alone, without --verify-cert, \
+                 --cert-sha256 or each other"
+            );
         }
+        Ok(Self(if required {
+            Check::Required {
+                verify_chain,
+                pin_sha256: pin.map(parse_sha256).transpose()?,
+            }
+        } else if accept_changed {
+            Check::KnownOrChanged
+        } else if no_check || no_check_env {
+            Check::Nothing
+        } else {
+            Check::Known
+        }))
+    }
+
+    /// Judge the certificate of a server that has proven to hold its key. Returns what to
+    /// tell the user, if anything.
+    fn judge(
+        self,
+        server: &Destination,
+        actual: &Fingerprint,
+        known: Option<&KnownCertificates>,
+    ) -> Result<Option<String>> {
+        let accept_changed = match self.0 {
+            Check::Nothing => {
+                return Ok(Some(
+                    "warning: the server's certificate wasn't checked".to_owned(),
+                ));
+            }
+            Check::Required { pin_sha256, .. } => {
+                return match pin_sha256 {
+                    Some(expected) if expected != *actual => bail!(
+                        "server certificate does not match --cert-sha256 (expected {}, server presented {})",
+                        hex_lower(&expected),
+                        hex_lower(actual)
+                    ),
+                    _ => Ok(None),
+                };
+            }
+            Check::Known => false,
+            Check::KnownOrChanged => true,
+        };
+        let address = server.addr_string();
+        let shown = hex_lower(actual);
+        let Some(known) = known else {
+            return Ok(Some(format!(
+                "warning: there's no place to remember the certificate of {address} \
+                 (SHA-256 {shown}), so a change wouldn't be noticed. \
+                 RDPDO_KNOWN_CERTIFICATES can name a file"
+            )));
+        };
+        let file = known.path().display();
+        let before = known.of(server)?;
+        match before {
+            Some(before) if before == *actual => return Ok(None),
+            Some(before) if !accept_changed => bail!(
+                "the certificate of {address} has changed, so no password was sent\n  \
+                 remembered: {}\n  presented:  {shown}\n\
+                 If the server was installed again or got a new certificate, connect once with \
+                 --accept-changed-cert. If you didn't expect this, someone may be posing as the \
+                 server. The certificates are remembered in {file}",
+                hex_lower(&before)
+            ),
+            _ => {}
+        }
+        let news = if before.is_some() {
+            "the changed certificate"
+        } else {
+            "the certificate"
+        };
+        Ok(Some(match known.remember(server, actual) {
+            Ok(()) => format!(
+                "note: {news} of {address} (SHA-256 {shown}) is remembered in {file} and has to \
+                 be the same from now on"
+            ),
+            Err(error) => format!(
+                "warning: {news} of {address} (SHA-256 {shown}) couldn't be remembered, so a \
+                 change wouldn't be noticed: {error:#}"
+            ),
+        }))
     }
 }
 
-/// Environment variable that silences the unchecked-certificate warning.
-const NO_CERT_WARNING_ENV: &str = "RDPDO_NO_CERT_WARNING";
+/// Accepts any certificate, and makes the server prove that it holds the key to it.
+///
+/// A certificate is public. Without this proof, which ironrdp-tls leaves out when it accepts
+/// invalid certificates, anyone in between could show a copy of the right one, and comparing
+/// fingerprints would tell nothing.
+#[derive(Debug)]
+struct ProvesItsKey(WebPkiSupportedAlgorithms);
 
-fn cert_warning() -> &'static str {
-    "warning: the server's certificate wasn't checked. Use --verify-cert to require a \
-     chain that verifies against the system trust roots, or --cert-sha256 <hex> to \
-     require a specific certificate. Set RDPDO_NO_CERT_WARNING=1 to hide this warning."
+impl ServerCertVerifier for ProvesItsKey {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, signature, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, signature, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
 }
 
-/// The warning is shown for a connection that checks nothing, unless the
-/// environment variable is set to `1`.
-fn should_warn(policy: &CertPolicy, env_value: Option<&str>) -> bool {
-    policy.checks_nothing() && env_value != Some("1")
+async fn upgrade_with_proof<S>(
+    stream: S,
+    server_name: &str,
+) -> std::io::Result<(ironrdp_tls::TlsStream<S>, Certificate)>
+where
+    S: Unpin + AsyncRead + AsyncWrite,
+{
+    use std::io::Error;
+
+    // ironrdp-tls's settings, with the verifier replaced.
+    let mut config = ironrdp_tls::rustls_client_config(
+        ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+        server_name,
+        None,
+    )?;
+    let algorithms = config.crypto_provider().signature_verification_algorithms;
+    config
+        .dangerous()
+        .set_certificate_verifier(Arc::new(ProvesItsKey(algorithms)));
+    let name = ServerName::try_from(server_name.to_owned()).map_err(Error::other)?;
+    let mut tls_stream = TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await?;
+    tls_stream.flush().await?;
+    let certificate = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(<[_]>::first)
+        .ok_or_else(|| Error::other("the server showed no certificate"))?;
+    let certificate = Certificate::from_der(certificate).map_err(Error::other)?;
+    Ok((tls_stream, certificate))
 }
 
 /// SHA-256 of the certificate's DER encoding, the value `rdpsee cert` prints.
-fn sha256_of(certificate: &Certificate) -> Result<[u8; 32]> {
+fn sha256_of(certificate: &Certificate) -> Result<Fingerprint> {
     let der = certificate
         .to_der()
         .map_err(|e| anyhow::anyhow!("re-encode certificate DER: {e}"))?;
@@ -198,7 +374,7 @@ fn sha256_of(certificate: &Certificate) -> Result<[u8; 32]> {
 
 /// Parse a SHA-256 fingerprint: 64 hex digits in any case, optionally separated
 /// by colons (`AA:BB:...`), dashes or spaces.
-pub(crate) fn parse_sha256(text: &str) -> Result<[u8; 32]> {
+pub(crate) fn parse_sha256(text: &str) -> Result<Fingerprint> {
     let digits: String = text
         .chars()
         .filter(|c| !matches!(c, ':' | '-') && !c.is_whitespace())
@@ -221,32 +397,36 @@ pub(crate) fn parse_sha256(text: &str) -> Result<[u8; 32]> {
 /// server's certificate before anything else (credentials included) is sent.
 pub(crate) async fn upgrade_checked<S>(
     stream: S,
-    server_name: &str,
-    policy: &CertPolicy,
+    server: &Destination,
+    policy: CertPolicy,
+    known: Option<&KnownCertificates>,
 ) -> Result<(ironrdp_tls::TlsStream<S>, Certificate)>
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
-    if should_warn(policy, std::env::var(NO_CERT_WARNING_ENV).ok().as_deref()) {
-        eprintln!("{}", cert_warning());
-    }
-
-    let validation = if policy.verify_chain {
-        ironrdp_tls::CertificateValidation::Strict
-    } else {
-        ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate
+    use ironrdp_tls::{
+        CertificateValidation::{DangerouslyAcceptInvalidCertificate, Strict},
+        upgrade_with_certificate_validation as upgrade,
     };
-    let (tls_stream, certificate) =
-        ironrdp_tls::upgrade_with_certificate_validation(stream, server_name, validation)
+
+    let (tls_stream, certificate) = match policy.0 {
+        Check::Required {
+            verify_chain: true, ..
+        } => upgrade(stream, &server.name, Strict)
             .await
-            .map_err(|e| {
-                if policy.verify_chain {
-                    anyhow::anyhow!("TLS upgrade with --verify-cert: {e}")
-                } else {
-                    anyhow::anyhow!("TLS upgrade: {e}")
-                }
-            })?;
-    policy.check_pin(&certificate)?;
+            .context("TLS upgrade with --verify-cert")?,
+        Check::Nothing => upgrade(stream, &server.name, DangerouslyAcceptInvalidCertificate)
+            .await
+            .context("TLS upgrade")?,
+        _ => upgrade_with_proof(stream, &server.name).await.context(
+            "TLS upgrade, in which the server has to prove that it holds its certificate's key \
+             (--no-cert-check leaves that out)",
+        )?,
+    };
+    let note = policy.judge(server, &sha256_of(&certificate)?, known)?;
+    if let Some(note) = note.filter(|_| !is_set(NO_CERT_WARNING_ENV)) {
+        eprintln!("{note}");
+    }
     Ok((tls_stream, certificate))
 }
 
@@ -348,7 +528,7 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
 mod tests {
     use std::{
         path::Path,
-        process::{Child, Command, Stdio},
+        process::{Command, Stdio},
     };
 
     use tokio::net::TcpStream;
@@ -385,44 +565,100 @@ mod tests {
         assert!(err.to_string().contains("--cert-sha256"), "{err}");
     }
 
-    #[test]
-    fn default_policy_checks_nothing_and_warns() {
-        let policy = CertPolicy::default();
-        assert!(policy.checks_nothing());
-        assert!(should_warn(&policy, None));
-        assert!(should_warn(&policy, Some("0")));
-        assert!(!should_warn(&policy, Some("1")));
+    #[expect(clippy::fn_params_excessive_bools, reason = "one for each option")]
+    fn policy(verify: bool, pin: Option<&str>, changed: bool, none: bool, env: bool) -> Check {
+        CertPolicy::choose(verify, pin, changed, none, env)
+            .unwrap()
+            .0
     }
 
     #[test]
-    fn either_option_removes_the_warning() {
-        let verify = CertPolicy::from_args(true, None).unwrap();
-        let pinned = CertPolicy::from_args(false, Some(FINGERPRINT)).unwrap();
-        assert!(!should_warn(&verify, None));
-        assert!(!should_warn(&pinned, None));
-        assert!(CertPolicy::from_args(false, Some("nope")).is_err());
-    }
-
-    #[test]
-    fn warning_names_both_options_and_the_switch() {
-        let text = cert_warning();
-        for needle in ["--verify-cert", "--cert-sha256", "RDPDO_NO_CERT_WARNING"] {
-            assert!(text.contains(needle), "{text}");
+    fn the_options_choose_the_check() {
+        assert_eq!(policy(false, None, false, false, false), Check::Known);
+        assert_eq!(
+            policy(false, None, true, false, false),
+            Check::KnownOrChanged
+        );
+        assert_eq!(policy(false, None, false, true, false), Check::Nothing);
+        assert_eq!(policy(false, None, false, false, true), Check::Nothing);
+        // What the command line asks for isn't undone by the environment.
+        assert_eq!(
+            policy(false, None, true, false, true),
+            Check::KnownOrChanged
+        );
+        let pinned = Check::Required {
+            verify_chain: true,
+            pin_sha256: Some(parse_sha256(FINGERPRINT).unwrap()),
+        };
+        assert_eq!(policy(true, Some(FINGERPRINT), false, false, true), pinned);
+        assert!(CertPolicy::choose(false, Some("nope"), false, false, false).is_err());
+        for (verify, pin, changed, none) in [
+            (true, None, true, false),
+            (true, None, false, true),
+            (false, Some(FINGERPRINT), false, true),
+            (false, None, true, true),
+        ] {
+            assert!(CertPolicy::choose(verify, pin, changed, none, false).is_err());
         }
     }
 
-    /// A throwaway self-signed server, run by the system `openssl`.
-    struct TlsServer {
-        child: Child,
-        port: u16,
+    fn known_file(name: &str) -> KnownCertificates {
+        let dir = std::env::temp_dir().join(format!("rdpdo-judge-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        KnownCertificates::at(dir.join("known"))
+    }
+
+    #[test]
+    fn a_changed_certificate_is_refused_until_it_is_accepted() {
+        let known = known_file("changed");
+        let server: Destination = "host".parse().unwrap();
+        let judge =
+            |check, sha256: &Fingerprint| CertPolicy(check).judge(&server, sha256, Some(&known));
+        let first = judge(Check::Known, &[1; 32]).unwrap().unwrap();
+        assert!(
+            first.starts_with("note:") && first.contains("host:3389"),
+            "{first}"
+        );
+        assert_eq!(judge(Check::Known, &[1; 32]).unwrap(), None);
+
+        let refused = judge(Check::Known, &[2; 32]).unwrap_err().to_string();
+        for part in [
+            "has changed",
+            "--accept-changed-cert",
+            &hex_lower(&[1; 32]),
+            &hex_lower(&[2; 32]),
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        // A refusal changes nothing.
+        assert_eq!(judge(Check::Known, &[1; 32]).unwrap(), None);
+
+        assert!(judge(Check::KnownOrChanged, &[2; 32]).unwrap().is_some());
+        assert_eq!(judge(Check::Known, &[2; 32]).unwrap(), None);
+        assert!(judge(Check::Known, &[1; 32]).is_err());
+    }
+
+    #[test]
+    fn a_certificate_that_cant_be_remembered_is_said_and_not_refused() {
+        let server: Destination = "host".parse().unwrap();
+        let judge = |known: Option<&KnownCertificates>| {
+            CertPolicy::default().judge(&server, &[1; 32], known)
+        };
+        assert!(judge(None).unwrap().unwrap().starts_with("warning:"));
+        // A folder can't be made inside a file.
+        let blocked = KnownCertificates::at(std::env::current_exe().unwrap().join("known"));
+        let answer = judge(Some(&blocked));
+        assert!(answer.is_err() || answer.unwrap().unwrap().starts_with("warning:"));
+    }
+
+    /// A throwaway self-signed certificate and its key, made by the system `openssl`.
+    struct TestCertificate {
         fingerprint: String,
         dir: std::path::PathBuf,
     }
 
-    impl Drop for TlsServer {
+    impl Drop for TestCertificate {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -441,12 +677,10 @@ mod tests {
 
     /// `None` when `openssl` isn't available, so the live tests skip rather than fail.
     ///
-    /// Also `None` on Windows. The first CI run that included these tests hung the Windows
-    /// job for more than 90 minutes with no output, where a job normally takes under 4.
-    /// Which test hung wasn't established, so the tests that start a child process skip
-    /// there. The fingerprint and policy tests above cover the same code without one, and
-    /// Linux and macOS run these against a real server.
-    fn start_tls_server(tag: &str) -> Option<TlsServer> {
+    /// Also `None` on Windows, where the first CI run of these tests hung for more than 90
+    /// minutes with no output. They ran `openssl` as the server as well then, and which test
+    /// hung wasn't established. Linux and macOS run them.
+    fn make_certificate(tag: &str) -> Option<TestCertificate> {
         if cfg!(windows) {
             return None;
         }
@@ -484,95 +718,161 @@ mod tests {
         )?;
         let fingerprint = line.trim().split_once('=')?.1.to_owned();
 
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .ok()?
-            .local_addr()
-            .ok()?
-            .port();
-        let child = Command::new("openssl")
-            .args([
-                "s_server",
-                "-accept",
-                &port.to_string(),
-                "-cert",
-                "cert.pem",
-                "-key",
-                "key.pem",
-                "-quiet",
-            ])
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let server = TlsServer {
-            child,
-            port,
-            fingerprint,
-            dir,
-        };
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Some(server);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        None
+        Some(TestCertificate { fingerprint, dir })
     }
 
-    async fn connect_with(server: &TlsServer, policy: &CertPolicy) -> Result<Certificate> {
-        let stream = TcpStream::connect(("127.0.0.1", server.port)).await?;
-        let (_tls, certificate) = upgrade_checked(stream, "localhost", policy).await?;
+    async fn connect_with(
+        port: u16,
+        check: Check,
+        known: Option<&KnownCertificates>,
+    ) -> Result<Certificate> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let server: Destination = format!("localhost:{port}").parse()?;
+        let (_tls, certificate) =
+            upgrade_checked(stream, &server, CertPolicy(check), known).await?;
         Ok(certificate)
     }
 
+    fn pinned(fingerprint: &str) -> Check {
+        policy(false, Some(fingerprint), false, false, false)
+    }
+
     #[tokio::test]
-    async fn live_default_still_accepts_a_self_signed_server() {
-        let Some(server) = start_tls_server("default") else {
+    async fn live_a_self_signed_server_is_remembered() {
+        let Some(own) = make_certificate("known") else {
             eprintln!("skipped: openssl isn't available");
             return;
         };
-        connect_with(&server, &CertPolicy::default()).await.unwrap();
+        let port = serve(&own.dir, &own.dir, true).await;
+        let known = known_file("live");
+        for _ in 0..2 {
+            connect_with(port, Check::Known, Some(&known))
+                .await
+                .unwrap();
+        }
+        let destination: Destination = format!("localhost:{port}").parse().unwrap();
+        assert_eq!(
+            known.of(&destination).unwrap(),
+            Some(parse_sha256(&own.fingerprint).unwrap())
+        );
     }
 
     #[tokio::test]
     async fn live_verify_cert_rejects_a_self_signed_server() {
-        let Some(server) = start_tls_server("verify") else {
+        let Some(own) = make_certificate("verify") else {
             eprintln!("skipped: openssl isn't available");
             return;
         };
-        let policy = CertPolicy::from_args(true, None).unwrap();
-        let err = connect_with(&server, &policy).await.unwrap_err();
-        assert!(err.to_string().contains("--verify-cert"), "{err}");
+        let port = serve(&own.dir, &own.dir, true).await;
+        let check = policy(true, None, false, false, false);
+        let err = connect_with(port, check, None).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("--verify-cert"), "{err}");
         // A rejection by the verifier, not a missing trust store.
-        assert!(
-            err.to_string().contains("invalid peer certificate"),
-            "{err}"
-        );
+        assert!(err.contains("invalid peer certificate"), "{err}");
     }
 
     #[tokio::test]
     async fn live_pin_accepts_the_matching_fingerprint_and_rejects_another() {
-        let Some(server) = start_tls_server("pin") else {
+        let Some(own) = make_certificate("pin") else {
             eprintln!("skipped: openssl isn't available");
             return;
         };
+        let port = serve(&own.dir, &own.dir, true).await;
         // openssl prints the fingerprint upper-case with colons.
-        let right = CertPolicy::from_args(false, Some(&server.fingerprint)).unwrap();
-        let certificate = connect_with(&server, &right).await.unwrap();
+        let certificate = connect_with(port, pinned(&own.fingerprint), None)
+            .await
+            .unwrap();
         assert_eq!(
-            hex_lower(&sha256_of(&certificate).unwrap()),
-            parse_sha256(&server.fingerprint)
-                .map(|b| hex_lower(&b))
-                .unwrap()
+            sha256_of(&certificate).unwrap(),
+            parse_sha256(&own.fingerprint).unwrap()
         );
-
-        let wrong = CertPolicy::from_args(false, Some(FINGERPRINT)).unwrap();
-        let err = connect_with(&server, &wrong).await.unwrap_err();
+        let err = connect_with(port, pinned(FINGERPRINT), None)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("does not match --cert-sha256"),
             "{err}"
         );
+    }
+
+    /// Serves TLS with the certificate in `shown` and the key in `held`, and returns the port.
+    async fn serve(shown: &Path, held: &Path, tls13: bool) -> u16 {
+        use tokio_rustls::rustls::{
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
+            sign::CertifiedKey,
+            version,
+        };
+
+        #[derive(Debug)]
+        struct Always(Arc<CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Always {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let provider = ironrdp_tls::rustls_client_config(
+            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            "localhost",
+            None,
+        )
+        .unwrap()
+        .crypto_provider()
+        .clone();
+        let certificate = CertificateDer::from_pem_file(shown.join("cert.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(held.join("key.pem")).unwrap();
+        let key = provider.key_provider.load_private_key(key).unwrap();
+        let versions = [if tls13 {
+            &version::TLS13
+        } else {
+            &version::TLS12
+        }];
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Always(Arc::new(CertifiedKey::new(
+                vec![certificate],
+                key,
+            )))));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Runs until the test's runtime ends.
+        tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                // Kept, so that the client is the one who closes.
+                open.push(acceptor.accept(stream).await);
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn live_a_copied_certificate_without_its_key_is_refused() {
+        let (Some(real), Some(impostor)) = (make_certificate("real"), make_certificate("impostor"))
+        else {
+            eprintln!("skipped: openssl isn't available");
+            return;
+        };
+        for tls13 in [true, false] {
+            // The control: with the key, the same server is accepted.
+            let port = serve(&real.dir, &real.dir, tls13).await;
+            connect_with(port, pinned(&real.fingerprint), None)
+                .await
+                .unwrap();
+            let port = serve(&real.dir, &impostor.dir, tls13).await;
+            let err = connect_with(port, pinned(&real.fingerprint), None)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains("prove"), "{err}");
+            assert!(err.contains("BadSignature"), "{err}");
+            // Without the check nobody notices.
+            let port = serve(&real.dir, &impostor.dir, tls13).await;
+            connect_with(port, Check::Nothing, None).await.unwrap();
+        }
     }
 }

@@ -9,7 +9,7 @@ Add `--record` to any chain to capture the commands and their timing to a
 `.rdpdo` file:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass --record session.rdpdo \
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD --record session.rdpdo \
   type "hello" key enter pause 2 capture /tmp/out.png
 ```
 
@@ -19,8 +19,8 @@ Play the recording back against a server. An optional speed multiplier runs it
 faster or slower than recorded:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass play session.rdpdo
-rdpdo -s 192.168.1.10 -u user -p pass play session.rdpdo 2.0   # twice as fast
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD play session.rdpdo
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD play session.rdpdo 2.0   # twice as fast
 ```
 
 ## Convert between recording and script
@@ -37,7 +37,7 @@ rdpdo convert session.rdpdo setup.rdpdo-script
 run it:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass run setup.rdpdo-script
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD run setup.rdpdo-script
 ```
 
 ## Author a script directly

@@ -31,14 +31,26 @@ one help and flag style, accept the same connection flags (`-s/--server`,
 command. Run `<tool> --help` for global flags and `<tool> help <command>` for
 any command's full detail.
 
-**Server certificates.** By default a session connection doesn't check the
-server's certificate, so self-signed test servers work with no flags, and a
-warning on stderr says so (set `RDPDO_NO_CERT_WARNING=1` to hide it).
-`--verify-cert` fails the connection unless the certificate chain verifies
-against the system trust roots and matches the host name. `--cert-sha256 <hex>`
-fails it unless the leaf certificate's SHA-256 fingerprint is the given value, as
-`rdpsee cert` prints it (colons and case don't matter). Both can be given
-together. They apply to commands that open a session, not to `rdpsee cert`,
+**Passwords.** Give one as `-p env:VARIABLE`, from an exported variable, or `-p file:PATH`.
+Written out on the command line it shows in the process list, and the tools warn about it.
+
+**Server certificates.** RDP servers mostly sign their own certificate, so rdpdo and
+rdpsee treat them as SSH treats host keys. The first time you connect to a server, its
+certificate is remembered and a note says so. From then on the server has to show the
+same one, and prove that it holds the key to it, before a password is sent. If the
+certificate has changed, the connection is refused.
+
+| Option | Use |
+|---|---|
+| `--accept-changed-cert` | Once, after the server was installed again or got a new certificate |
+| `--cert-sha256 <hex>` | Require this fingerprint, as `rdpsee cert` prints it (colons and case don't matter) |
+| `--verify-cert` | Require a chain that verifies against the system trust roots and matches the host name |
+| `--no-cert-check` | Check nothing, for test servers that are replaced all the time. Anyone in between can then read the password |
+
+`RDPDO_NO_CERT_CHECK=1` does what `--no-cert-check` does, for scripts.
+`RDPDO_KNOWN_CERTIFICATES=FILE` names another file than `rdpdo/known_certificates` in your
+configuration directory, for example one that a CI job brings along. `RDPDO_NO_CERT_WARNING=1`
+hides the notes. The checks apply to commands that open a session, not to `rdpsee cert`,
 `id` or `scan`, which only inspect.
 
 ### rdpsee (observe)
@@ -60,7 +72,7 @@ rdpsee scan 10.0.0.0/24 --ci --expect tls,nla
 rdpsee -s host cert                       # TLS certificate
 rdpsee -s host id                         # server fingerprint
 rdpsee -s host report                     # negotiated capabilities
-rdpsee -s host -u user -p pass shot d.png # post-login screenshot
+rdpsee -s host -u user -p env:RDP_PASSWORD shot d.png # post-login screenshot
 ```
 
 ### rdpdo (act)
@@ -73,7 +85,7 @@ invocation, run in order against one persistent connection,
 |---|---|
 | Input | type, utype, key, click, doubleclick, drag, scroll, type-password, mouse-hide |
 | Capture | capture (full/region/stdout), rcapture, timelapse |
-| Visual matching | expect, waitfor, expectclick, rexpect, repeat-key, measure, diff |
+| Visual matching | expect, waitfor, expectclick, rexpect, repeat-key, measure, diff, compare-pictures |
 | Stability | wait-still, wait-change |
 | Clipboard | set/get-clipboard, clipboard-send-file, clipboard-recv-file |
 | Display | resize, monitor |
@@ -83,11 +95,11 @@ invocation, run in order against one persistent connection,
 | Calibration | calibrate (click-grid profile generation) |
 | Scripting | run, play, convert, retry, soft |
 | Baseline | baseline update/list/check |
-| Info | info, perf, status, watch, help |
+| Info | info, perf, codec-info, status, watch, help |
 
 ```bash
 rdpdo -s host type "hello" key enter pause 2 capture /tmp/out.png
-rdpdo -s host -u user -p pass login user pass expect /tmp/desktop.png
+rdpdo -s host -u user -p env:RDP_PASSWORD login user pass expect /tmp/desktop.png
 rdpdo -s host --junit results.xml expect /tmp/app.png 0.95 30
 rdpdo -s host --record /tmp/session.rdpdo run ./setup.rdpdo-script
 ```
@@ -112,7 +124,7 @@ rdpsee -s 192.168.1.10 scan
 rdpsee -s 192.168.1.10 report
 
 # Drive a session
-rdpdo -s 192.168.1.10 -u user -p pass type "hello" key enter capture /tmp/out.png
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD type "hello" key enter capture /tmp/out.png
 ```
 
 ## Installation
@@ -141,8 +153,17 @@ warning on first run. Configuration (profiles, calibration) lives under
 
 ### macOS
 
-Build from source on Apple Silicon (arm64); Intel Macs are not tested. For H.264
-decode, install OpenH264 with Homebrew:
+The release includes `rdpsee` and `rdpdo` for Apple Silicon
+(`aarch64-apple-darwin`). They aren't signed with an Apple certificate, so macOS
+refuses to open a copy you downloaded with a browser. Check the archive's GPG
+signature first, unpack it, then clear the quarantine flag:
+
+```bash
+xattr -d com.apple.quarantine rdpsee rdpdo
+```
+
+Intel Macs aren't tested; build from source there. For H.264 decode, install
+OpenH264 with Homebrew:
 
 ```bash
 brew install openh264

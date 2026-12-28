@@ -17,7 +17,7 @@ rdpsee -s 192.168.1.10 shot login.png
 With credentials, it captures the post-login desktop:
 
 ```bash
-rdpsee -s 192.168.1.10 -u user -p pass shot desktop.png
+rdpsee -s 192.168.1.10 -u user -p env:RDP_PASSWORD shot desktop.png
 ```
 
 If you omit the path, it writes `screenshot.png`. `shot` polls for real content
@@ -30,7 +30,7 @@ When you are already driving a session, use `rdpdo capture` as one command in th
 chain:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass \
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD \
   wait-still capture /tmp/desktop.png
 ```
 
@@ -48,7 +48,7 @@ The mouse pointer can appear in a screenshot and cause spurious differences when
 comparing images. Move it off-screen before capturing:
 
 ```bash
-rdpdo -s host -u user -p pass mouse-hide capture /tmp/clean.png
+rdpdo -s host -u user -p env:RDP_PASSWORD mouse-hide capture /tmp/clean.png
 ```
 
 ## Capture a series over time
@@ -56,7 +56,7 @@ rdpdo -s host -u user -p pass mouse-hide capture /tmp/clean.png
 To watch a screen change (an installer, a boot sequence), use `timelapse`:
 
 ```bash
-rdpdo -s host -u user -p pass timelapse /tmp/frame-{n}.png --interval 1000 --count 30
+rdpdo -s host -u user -p env:RDP_PASSWORD timelapse /tmp/frame-{n}.png --interval 1000 --count 30
 ```
 
 ## Notes

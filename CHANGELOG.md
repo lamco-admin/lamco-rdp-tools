@@ -7,6 +7,34 @@ both binaries (`rdpsee`, `rdpdo`) ship together.
 
 ## [Unreleased]
 
+## [1.7.0] (2026-12-28)
+
+This release closes a gap in how the tools check a server's certificate, and checks it by default. It also decodes full-color H.264 and can measure, frame by frame, how close the decoded picture is to what the server sent.
+
+**Before you update scripts:** `rdpdo` and `rdpsee` now refuse a server whose certificate has changed since the last connection. If your scripts talk to machines that are installed again and again, give them `RDPDO_NO_CERT_CHECK=1`, or use `--accept-changed-cert` once after each installation.
+
+### Security
+
+- **`rdpdo` and `rdpsee` check the server's certificate by default.** The certificate of the first connection to a server is remembered, and a later connection is refused before the password is sent if the server shows another one. `--accept-changed-cert` accepts and remembers a changed certificate. `--no-cert-check` or `RDPDO_NO_CERT_CHECK=1` gives the earlier behavior. `RDPDO_KNOWN_CERTIFICATES=FILE` names another file to remember the certificates in. Commands that only inspect, `rdpsee cert`, `id` and `scan`, are as before.
+- **`--cert-sha256` now makes the server prove that it holds the certificate's key.** Before, a server that showed a copy of the right certificate without having its key passed the check, so someone between the client and the server could get past it. This affects 1.6.0, the only release that had the option. `--verify-cert` wasn't affected.
+- Libraries with known vulnerabilities are updated to fixed versions: curve25519-dalek 5.1.1, libz-sys 1.1.33, p521 0.14.1, serde_json 1.0.157 and url 2.5.9. `cargo audit` reports none now.
+
+### Added
+
+- `rdpdo` and `rdpsee` decode AVC444 and AVC444v2. With an OpenH264 library loaded they now offer the server EGFX V10.7 down to V8 (before, only V8.1 and V8), so a server that has full-color H.264 may use it, and the capture shows the full chroma. Without OpenH264 nothing changes.
+- The release has an archive for macOS on Apple Silicon. Its programs have no Apple signature, so the README says how to clear the quarantine flag of a download.
+- `rdpdo codec-info` prints which codecs painted what: frames and mixed frames, per-codec regions, pixels, approximate wire bytes and decode time (total, P50, P99, max), how many frames were made of which codecs, the share of the screen each codec last painted, and the share that is lossy. `RDPDO_GFX_TRACE=FILE` also writes one JSON line per painted region. `solid_fill`, `surface_copy` and `cache_blit` count as codecs, and Progressive is told apart from Uncompressed.
+- `RDPDO_GFX_PICTURES=FILE` makes `rdpdo` record the picture it has decoded at the end of every EGFX frame, in the `.llcap` format lamco-rdp-server uses for the pictures it captured, with an index beside it (`FILE.index.ndjson`) that gives each picture's EGFX frame id. A desktop that changes size continues in `FILE-2`, `FILE-3` and so on.
+- `rdpdo compare-pictures SOURCE.llcap CLIENT.llcap` compares, offline, the client's picture after each frame with the picture the server sent as that frame: frames compared, largest and mean difference of a color channel, PSNR, and pixels over a tolerance. With `--trace` (the `RDPDO_GFX_TRACE` file of the run) it gives the same figures for each codec's regions and for the part of each picture its frame didn't paint, and lists the regions that differ most. `frames_source_unrecorded` says how many of the frames it couldn't compare were sent with a picture that the server's recording dropped (server index schema 2).
+- The `RDPDO_GFX_TRACE` file has a `record` field on every line, each region's place on screen (`out_x`, `out_y`), and a `frame` line after each frame's regions with the server's frame id (`egfx_frame_id`).
+- `rdpdo codec-info` and the trace give the time inside the H.264 decoder for each picture (`decoder_ms`, `decoder_us`), measured around the decoder's call, and a frame line says when the client began painting the frame (`paint_started_ms`).
+- `RDPDO_EGFX_CAPS` takes a comma-separated list of tiers to offer (`v8`, `v81`, `v10`, `v101` to `v107`), where it took only `v8`. `RDPDO_EGFX_CAPS=v81` restores the earlier offer. A name that is no tier is ignored.
+
+### Changed
+
+- The tools build on the IronRDP releases of 2026-12-18 (ironrdp-egfx 0.6, ironrdp-session 0.15, ironrdp-connector 0.14, ironrdp-graphics 0.12). Two decode fixes come with them: RemoteFX Progressive keeps the fractional precision of its inverse transform, and a clipped ClearCodec band no longer leaves stale columns behind.
+- The examples in the documentation give passwords as `env:VARIABLE` and no longer in the command line itself, where they show in the process list.
+
 ## [1.6.0] (2026-12-16)
 
 This release acts on a code audit of the toolkit. Two commands now fail where they used to go on, on purpose: `rdpsee scan --ci` refuses to run without an expectation, and `rdpdo expectclick` fails where it used to click the middle of the screen. Connections still accept any server certificate by default, and a literal password on the command line still works, but both now print a warning. Scratch files moved to a private per-user directory.

@@ -41,7 +41,12 @@ pub async fn run_cli() {
             std::process::exit(EXIT_FAILURE);
         }
     }
-    match cert::CertPolicy::from_args(cli.verify_cert, cli.cert_sha256.as_deref()) {
+    match cert::CertPolicy::from_args(
+        cli.verify_cert,
+        cli.cert_sha256.as_deref(),
+        cli.accept_changed_cert,
+        cli.no_cert_check,
+    ) {
         Ok(policy) => cli.cert_policy = policy,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -244,6 +249,7 @@ async fn run(cli: &Cli, clock_paused: &watch::Sender<bool>) -> Result<usize> {
         matches!(
             c,
             Command::Diff { .. }
+                | Command::ComparePictures { .. }
                 | Command::Convert { .. }
                 | Command::AudioVerify { .. }
                 | Command::Help(_)
@@ -272,7 +278,7 @@ async fn run(cli: &Cli, clock_paused: &watch::Sender<bool>) -> Result<usize> {
     info!(destination = %dest.addr_string(), "Connecting");
 
     let connect_result =
-        connection::connect_headless(&dest, connector_config, &cli.cert_policy).await?;
+        connection::connect_headless(&dest, connector_config, cli.cert_policy).await?;
     let mut session = HeadlessSession::from_connect_result(connect_result);
     session.set_server_addr(&cli.server);
 
@@ -483,11 +489,13 @@ fn format_command_name(cmd: &Command, idx: usize) -> String {
         Command::Rexpect { region, .. } => format!("rexpect {region}"),
         Command::Info => "info".to_owned(),
         Command::Perf => "perf".to_owned(),
+        Command::CodecInfo => "codec-info".to_owned(),
         Command::Rcapture { region, .. } => format!("rcapture {region}"),
         Command::Run(s) => format!("run {s}"),
         Command::Play { path, .. } => format!("play {path}"),
         Command::Convert { .. } => "convert".to_owned(),
         Command::Diff { .. } => "diff".to_owned(),
+        Command::ComparePictures { .. } => "compare-pictures".to_owned(),
         Command::AcceptPortal { compositor, .. } => format!("accept-portal {compositor}"),
         Command::Unlock { compositor, .. } => format!("unlock {compositor}"),
         Command::Login { username, .. } => format!("login {username}"),
@@ -582,10 +590,12 @@ fn screen_wait(cmd: &Command) -> Option<Duration> {
         | Command::WaitChange { .. }
         | Command::Info
         | Command::Perf
+        | Command::CodecInfo
         | Command::Run(_)
         | Command::Play { .. }
         | Command::Convert { .. }
         | Command::Diff { .. }
+        | Command::ComparePictures { .. }
         | Command::AcceptPortal { .. }
         | Command::Unlock { .. }
         | Command::Login { .. }
@@ -1406,6 +1416,10 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
             let perf = session.performance_report();
             println!("{}", serde_json::to_string_pretty(&perf)?);
         }
+        Command::CodecInfo => {
+            let codecs = session.codec_report();
+            println!("{}", serde_json::to_string_pretty(&codecs)?);
+        }
         Command::Rcapture { region, path } => {
             capture::save_capture(session, path, Some(region.as_str()))?;
         }
@@ -2133,6 +2147,7 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
         Command::Help(_)
         | Command::Convert { .. }
         | Command::Diff { .. }
+        | Command::ComparePictures { .. }
         | Command::AudioVerify { .. } => {
             dispatch_offline(cmd)?;
         }
@@ -2144,6 +2159,24 @@ async fn dispatch_command_inner(session: &mut HeadlessSession, cmd: &Command) ->
 #[expect(clippy::too_many_lines)]
 fn dispatch_offline(cmd: &Command) -> Result<()> {
     match cmd {
+        Command::ComparePictures {
+            source,
+            client,
+            source_index,
+            client_index,
+            trace,
+            tolerance,
+        } => {
+            let comparison = crate::picture_compare::compare(&crate::picture_compare::Inputs {
+                source: source.into(),
+                source_index: source_index.as_ref().map(Into::into),
+                client: client.into(),
+                client_index: client_index.as_ref().map(Into::into),
+                trace: trace.as_ref().map(Into::into),
+                tolerance: tolerance.unwrap_or(crate::picture_compare::DEFAULT_TOLERANCE),
+            })?;
+            println!("{}", serde_json::to_string_pretty(&comparison)?);
+        }
         Command::Convert { input, output } => {
             recorder::convert_to_script(input, output)?;
             info!("Converted {input} -> {output}");
@@ -2399,6 +2432,7 @@ fn record_command(rec: &mut recorder::SessionRecorder, cmd: &Command) -> Result<
         ),
         Command::Info => rec.record("info", &[]),
         Command::Perf => rec.record("perf", &[]),
+        Command::CodecInfo => rec.record("codec-info", &[]),
         Command::Rcapture { region, path } => rec.record("rcapture", &[region, path]),
         Command::Run(script) => rec.record("run", &[script.as_str()]),
         Command::AcceptPortal { compositor, .. } => rec.record("accept-portal", &[compositor]),
@@ -2489,6 +2523,7 @@ fn record_command(rec: &mut recorder::SessionRecorder, cmd: &Command) -> Result<
         Command::Play { .. }
         | Command::Convert { .. }
         | Command::Diff { .. }
+        | Command::ComparePictures { .. }
         | Command::Help(_)
         | Command::Session => Ok(()),
         Command::Status => rec.record("status", &[]),
@@ -2773,7 +2808,7 @@ async fn reconnect_session(
     );
     let connected = tokio::time::timeout(
         RECONNECT_TIMEOUT,
-        connection::connect_headless(dest, connector_config, &cli.cert_policy),
+        connection::connect_headless(dest, connector_config, cli.cert_policy),
     )
     .await;
     let result = match connected {

@@ -54,6 +54,8 @@ pub(crate) struct HeadlessSession {
     egfx_negotiated: Arc<AtomicBool>,
     egfx_caps: Arc<Mutex<Option<String>>>,
     egfx_frame_count: Arc<AtomicU64>,
+    /// What painted what, filled by the EGFX handler and stamped per PDU here.
+    gfx_trace: Arc<Mutex<crate::gfx_trace::GfxTrace>>,
     /// Server capabilities observed while connecting, for the `info`/`report` output.
     observed: crate::connection::ObservedCapabilities,
     reader: ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<ErasedStream>>,
@@ -161,6 +163,22 @@ impl SessionMetrics {
     }
 }
 
+/// The MCS channel a server-to-client PDU of static or dynamic channel data came on, which
+/// is how the graphics trace tells the fragments of one EGFX frame from other traffic.
+fn data_channel_of(action: ironrdp_pdu::Action, payload: &[u8]) -> Option<u16> {
+    if action != ironrdp_pdu::Action::X224 {
+        return None;
+    }
+    let message =
+        ironrdp_core::decode::<ironrdp_pdu::x224::X224<ironrdp_pdu::mcs::McsMessage<'_>>>(payload)
+            .ok()?
+            .0;
+    match message {
+        ironrdp_pdu::mcs::McsMessage::SendDataIndication(indication) => Some(indication.channel_id),
+        _ => None,
+    }
+}
+
 fn frame_interval_percentiles(times: &[Instant]) -> (Option<f64>, Option<f64>) {
     if times.len() < 2 {
         return (None, None);
@@ -198,6 +216,7 @@ impl HeadlessSession {
             egfx_negotiated,
             egfx_caps,
             egfx_frame_count,
+            gfx_trace,
             clipboard_state,
             audio_state,
             observed,
@@ -229,6 +248,14 @@ impl HeadlessSession {
             // A desktop session: drawing orders stay ignored.
             window_support_level: _,
             monitor_layout: _,
+            // Connector 0.13 and 0.14 report these. The session doesn't act on any of
+            // them: it draws no orders and runs no remote applications.
+            selected_protocol: _,
+            kerberos_authenticated: _,
+            rail_support_level: _,
+            drawing_orders_color_depth: _,
+            network_characteristics: _,
+            server_rdp_version: _,
         } = connection_result;
 
         let active_stage = ActiveStageBuilder {
@@ -252,6 +279,7 @@ impl HeadlessSession {
             egfx_negotiated,
             egfx_caps,
             egfx_frame_count,
+            gfx_trace,
             observed,
             reader,
             writer,
@@ -445,10 +473,22 @@ impl HeadlessSession {
         // The read time lets the session answer a Bandwidth Measure Stop with a real
         // byte rate instead of 0 kbps.
         let received_at = self.reader.last_read_at();
-        match self
+        self.gfx_trace
+            .lock()
+            .expect("graphics trace mutex poisoned")
+            .begin_pdu(
+                Instant::now(),
+                payload.len(),
+                data_channel_of(action, payload),
+            );
+        let processed = self
             .active_stage
-            .process(&mut self.image, action, payload, received_at)
-        {
+            .process(&mut self.image, action, payload, received_at);
+        self.gfx_trace
+            .lock()
+            .expect("graphics trace mutex poisoned")
+            .end_pdu(Instant::now());
+        match processed {
             Ok(outputs) => Ok(outputs),
             Err(e) if format!("{e:?}").contains("non existing DVC channel") => {
                 debug!(error = ?e, "Skipping data PDU for an unhandled DVC channel");
@@ -670,6 +710,16 @@ impl HeadlessSession {
     /// Capabilities observed while connecting (security, channels, codecs, color depth).
     pub(crate) fn observed_capabilities(&self) -> &crate::connection::ObservedCapabilities {
         &self.observed
+    }
+
+    /// Which codecs painted what so far, and how long each took to decode.
+    pub(crate) fn codec_report(&self) -> crate::gfx_trace::CodecReport {
+        let mut trace = self
+            .gfx_trace
+            .lock()
+            .expect("graphics trace mutex poisoned");
+        trace.flush();
+        trace.report()
     }
 
     pub(crate) fn performance_report(&self) -> PerformanceReport {

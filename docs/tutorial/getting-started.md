@@ -76,7 +76,7 @@ codecs:     RemoteFX
 channels:   cliprdr, drdynvc, rdpsnd
 ```
 
-If your server requires a login, add `-u user -p pass`. Either way, `report`
+If your server requires a login, add `-u user -p env:RDP_PASSWORD`. Either way, `report`
 reads the negotiated session and reports it; it never drives anything.
 
 Add `--json` to any command to get machine-readable output:
@@ -96,13 +96,13 @@ rdpdo -s 192.168.1.10 capture /tmp/first.png
 ```
 
 Open `/tmp/first.png` — that is the server's current screen. (If your server
-shows a login screen and refuses anonymous connections, add `-u user -p pass`.)
+shows a login screen and refuses anonymous connections, add `-u user -p env:RDP_PASSWORD`.)
 
 Now chain a few actions together. The following moves the mouse off-screen so it
 does not appear in the shot, types some text, presses Enter, waits, and captures:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass \
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD \
   mouse-hide type "hello from rdpdo" key enter pause 1 capture /tmp/after.png
 ```
 
@@ -117,14 +117,14 @@ Automation that types blindly is fragile. `rdpdo` can wait for the screen to
 settle and assert on what it sees. Save a reference image of a known-good state:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass wait-still capture /tmp/desktop.png
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD wait-still capture /tmp/desktop.png
 ```
 
 `wait-still` waits until the screen stops changing before capturing, so you get a
 stable frame. Later, you can assert the screen matches that reference:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass expect /tmp/desktop.png 0.95 30
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD expect /tmp/desktop.png 0.95 30
 ```
 
 `expect` waits up to 30 seconds for the screen to match `/tmp/desktop.png` at 95%

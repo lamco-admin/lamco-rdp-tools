@@ -10,7 +10,7 @@ for evidence on failure.
 Capture the known-good image once, from a stable frame, and commit it:
 
 ```bash
-rdpdo -s host -u user -p pass mouse-hide wait-still capture baselines/desktop.png
+rdpdo -s host -u user -p env:RDP_PASSWORD mouse-hide wait-still capture baselines/desktop.png
 ```
 
 `mouse-hide` keeps the cursor out of the image and `wait-still` ensures the frame
@@ -19,7 +19,7 @@ is settled, so the reference is not noisy.
 ## The CI check
 
 ```bash
-rdpdo -s "$RDP_HOST" -u "$RDP_USER" -p "$RDP_PASSWORD" \
+rdpdo -s "$RDP_HOST" -u "$RDP_USER" -p env:RDP_PASSWORD \
   --junit results.xml --fail-capture artifacts/ \
   mouse-hide \
   expect baselines/desktop.png 0.95 60
@@ -41,7 +41,7 @@ To assert a specific element rather than the whole desktop, use `waitfor` (find 
 template anywhere) or `rexpect` (match a fixed region):
 
 ```bash
-rdpdo -s host -u user -p pass \
+rdpdo -s host -u user -p env:RDP_PASSWORD \
   waitfor baselines/ok-button.png 0.9 30 \
   rexpect 0,0,300x40 baselines/titlebar.png 0.95 10
 ```
@@ -66,7 +66,7 @@ stopping the run. A run with a soft failure finishes and exits `3` rather than
 `0`, so let the step accept `3` if those checks shouldn't fail the job:
 
 ```bash
-rdpdo -s host -u user -p pass --junit results.xml \
+rdpdo -s host -u user -p env:RDP_PASSWORD --junit results.xml \
   soft expect baselines/optional-banner.png 0.9 5 \
   expect baselines/desktop.png 0.95 60 || [ $? = 3 ]
 ```

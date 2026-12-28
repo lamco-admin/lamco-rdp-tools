@@ -1,6 +1,6 @@
 [package]
 name = "lamco-rdp-tools"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 rust-version = "1.94"
 publish = false
@@ -33,24 +33,27 @@ path = "src/bin/rdpdo.rs"
 # (the `ironrdp` umbrella is unused). ironrdp-svc is needed directly for
 # ChannelFlags when hand-encoding a multi-monitor DisplayControl DVC message
 # (encode_dvc_messages takes it; see session.rs::send_monitor_layout).
-# These are the 2026-10-27 release wave. ironrdp-egfx 0.4 was the first release
+# These are the 2026-12-18 release wave. ironrdp-egfx 0.4 was the first release
 # whose client decodes RemoteFX Progressive (IronRDP #1673); 0.5 keeps one tile
 # grid per surface across codec contexts (IronRDP #2117), without which Windows 11
 # left stale 64-pixel columns on screen.
-ironrdp-connector = "0.12"
-ironrdp-session = "0.13"
-ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
-ironrdp-tls = { version = "0.3", features = ["rustls"] }
-ironrdp-pdu = "0.11"
+ironrdp-connector = "0.14"
+ironrdp-session = "0.15"
+ironrdp-tokio = { version = "0.14", features = ["reqwest"] }
+ironrdp-tls = { version = "0.3.2", features = ["rustls"] }
+# The TLS library under ironrdp-tls, to make a server prove that it holds the key to its
+# certificate when a self-signed one is accepted (cert.rs). Keep it at the version ironrdp-tls has.
+tokio-rustls = { version = "0.26", default-features = false }
+ironrdp-pdu = "0.12"
 ironrdp-core = "0.3.1"
-ironrdp-cliprdr = "0.9"
-ironrdp-dvc = "0.10"
-ironrdp-egfx = { version = "0.5", features = ["openh264-libloading"] }
-ironrdp-input = "0.9"
-ironrdp-graphics = "0.11"
-ironrdp-displaycontrol = "0.10"
-ironrdp-rdpsnd = "0.11"
-ironrdp-svc = "0.10"
+ironrdp-cliprdr = "0.10"
+ironrdp-dvc = "0.11"
+ironrdp-egfx = { version = "0.6", features = ["openh264-libloading"] }
+ironrdp-input = "0.10"
+ironrdp-graphics = "0.12"
+ironrdp-displaycontrol = "0.12"
+ironrdp-rdpsnd = "0.12"
+ironrdp-svc = "0.11"
 
 # Runtime
 tokio = { version = "1", features = ["full"] }
@@ -75,11 +78,14 @@ yuv = { version = "0.8", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 imageproc = { version = "0.25", default-features = false, features = ["rayon"] }
 
+# Deflate for the picture recordings (.llcap); already in the tree through png.
+flate2 = "1"
+
 # Certificate inspection (rdpsee cert). Both are already in the IronRDP
 # dependency tree: ironrdp-tls returns an x509-cert Certificate directly.
 x509-cert = "0.3"
 sha2 = "0.10"
-ironrdp-rdpdr = "0.9"
+ironrdp-rdpdr = "0.10"
 
 [lints.rust]
 unsafe_code = "deny"

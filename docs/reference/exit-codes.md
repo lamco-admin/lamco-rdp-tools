@@ -76,7 +76,7 @@ to accept soft failures accepts `3` as well.
 
 ```bash
 # Exits 1 if the desktop never appears, 3 if only the optional banner was missing
-rdpdo -s host -u user -p pass \
+rdpdo -s host -u user -p env:RDP_PASSWORD \
   soft expect /tmp/banner.png 0.9 5 \
   retry 3 expect /tmp/desktop.png 0.95 60
 rc=$?
@@ -90,7 +90,7 @@ step:
 
 ```bash
 rdpsee scan 10.0.0.0/24 --ci --expect tls,nla || exit 1
-rdpdo -s host -u "$USER" -p "$PASS" --junit results.xml \
+rdpdo -s host -u "$USER" -p env:PASS --junit results.xml \
   expect /tmp/desktop.png 0.95 60
 ```
 

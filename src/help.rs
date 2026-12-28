@@ -544,6 +544,55 @@ static ALL_COMMANDS: &[CommandDoc] = &[
                 --threshold, also sets exit code for CI use. Diff modes: highlight \
                 (red overlay on changed pixels), side-by-side, heatmap (intensity-mapped).",
     },
+    CommandDoc {
+        name: "compare-pictures",
+        aliases: &[],
+        category: Category::Matching,
+        summary: "Compare the pictures a client decoded with the ones a server captured (no connection needed)",
+        syntax: "compare-pictures <source.llcap> <client.llcap> [--trace <file>] [--tolerance <n>] \
+                 [--source-index <file>] [--client-index <file>]",
+        args: &[
+            (
+                "<source.llcap>",
+                "The server's recording of the pictures it captured.",
+            ),
+            (
+                "<client.llcap>",
+                "The recording rdpdo made with RDPDO_GFX_PICTURES.",
+            ),
+            (
+                "--trace <file>",
+                "The RDPDO_GFX_TRACE file of the same run, to compare region by region.",
+            ),
+            (
+                "--tolerance <n>",
+                "A color channel off by more than this (0 to 255, default 16) counts as over tolerance.",
+            ),
+            (
+                "--source-index <file>",
+                "The source's index, when it isn't the recording's name with .index.ndjson added.",
+            ),
+            (
+                "--client-index <file>",
+                "The client's index, when it isn't the recording's name with .index.ndjson added.",
+            ),
+        ],
+        examples: &[
+            "RDPDO_GFX_PICTURES=client.llcap RDPDO_GFX_TRACE=client.ndjson rdpdo -s host pause 30",
+            "rdpdo compare-pictures server.llcap client.llcap --trace client.ndjson",
+        ],
+        needs_connection: false,
+        notes: "Each recording has an index beside it: JSON lines that give a picture's time in \
+                the recording (t_us) and the EGFX frame it is (egfx_frame_id). The client's \
+                picture after a frame is compared with the picture the server sent as that \
+                frame, and the result is printed as JSON: how many frames were compared, the \
+                largest and mean difference of a color channel, the PSNR, and the pixels over \
+                the tolerance. With --trace the same figures are given for each codec's regions \
+                and for the part of each picture its frame didn't paint, the regions that \
+                differ most are listed, and the pixels that changed between two sent pictures \
+                without being painted are counted. A lossy codec differs from its source by design, so \
+                these are measures and the exit code is 0 whatever they are.",
+    },
     // ── Screen Stability ────────────────────────────────────────────
     CommandDoc {
         name: "wait-still",
@@ -1102,6 +1151,35 @@ static ALL_COMMANDS: &[CommandDoc] = &[
                 frame interval percentiles (P50/P99), and byte counters.",
     },
     CommandDoc {
+        name: "codec-info",
+        aliases: &[],
+        category: Category::Info,
+        summary: "Print which codecs painted what, and their decode times, as JSON",
+        syntax: "codec-info",
+        args: &[],
+        examples: &[
+            "rdpdo -s host pause 10 codec-info",
+            "RDPDO_GFX_TRACE=regions.ndjson rdpdo -s host pause 10 codec-info",
+        ],
+        needs_connection: true,
+        notes: "Reports, for the session so far: frames, and how many carried more than \
+                one codec (mixed frames); the regions, pixels, approximate wire bytes and \
+                decode time (total, P50, P99, max) of each codec; how many frames were \
+                made of which codecs; the share of the screen each codec last painted and \
+                the share that is lossy; and the time to process each PDU that painted \
+                something. A region's decode time is the gap since the last event of its PDU, \
+                so a PDU's first region also carries the decompression and decode of the \
+                whole PDU: read the per-codec totals and the per-PDU times, not the \
+                per-region percentiles, for Progressive and AVC444. A large frame arrives as \
+                several PDUs and only the last paints, so the bytes of the PDUs before it on \
+                the same channel count as its bytes, split over its regions by area. Bytes of \
+                other channels (audio, clipboard) and acknowledgements are other bytes. The codec \
+                names include solid_fill, surface_copy and cache_blit, the commands that \
+                paint without a bitmap, and progressive, whose tiles ironrdp-egfx reports \
+                as uncompressed. Set RDPDO_GFX_TRACE to a file to also get one JSON line \
+                per region as it is painted.",
+    },
+    CommandDoc {
         name: "pause",
         aliases: &["sleep", "wait"],
         category: Category::Info,
@@ -1435,10 +1513,28 @@ pub(crate) fn after_help_text() -> String {
     out.push_str("  3  the chain finished, but a command marked `soft` failed\n\n");
 
     out.push_str("ENVIRONMENT:\n");
+    out.push_str("  RDPDO_NO_CERT_CHECK=1  same as --no-cert-check\n");
+    out.push_str(
+        "  RDPDO_KNOWN_CERTIFICATES=FILE  remember the servers' certificates there, not in\n",
+    );
+    out.push_str(
+        "                       rdpdo/known_certificates in your configuration directory\n",
+    );
+    out.push_str("  RDPDO_NO_CERT_WARNING=1  hide the notes about certificates\n");
     out.push_str("  RDPDO_EGFX_CAPS=v8   advertise EGFX 8.0 alone, so a server has to send raw\n");
     out.push_str(
-        "                       pixels (8.0 has neither H.264 nor RemoteFX Progressive)\n\n",
+        "                       pixels (8.0 has neither H.264 nor RemoteFX Progressive)\n",
     );
+    out.push_str(
+        "  RDPDO_EGFX_CAPS=v81,v8  advertise the tiers listed: v8, v81, v10, v101 to v107.\n",
+    );
+    out.push_str("                       Unset, rdpdo offers V10.7 down to V8 when an OpenH264\n");
+    out.push_str(
+        "                       library loads (so servers may send AVC444 and AVC444v2),\n",
+    );
+    out.push_str("                       and V8.1 and V8 without one\n");
+    out.push_str("  RDPDO_GFX_TRACE=FILE  write one JSON line per painted region to FILE (see\n");
+    out.push_str("                       `rdpdo help codec-info`)\n\n");
 
     out.push_str("EXAMPLES:\n");
     out.push_str("  rdpdo -s host type \"hello\" key enter pause 2 capture /tmp/out.png\n");

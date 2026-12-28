@@ -54,9 +54,19 @@ pub(crate) struct Cli {
     pub no_auth: bool,
 
     /// Fail unless the server's certificate chain verifies against the system trust
-    /// roots. Without this or --cert-sha256, no certificate is checked.
+    /// roots. Without an option, it has to be the one the server showed before.
     #[arg(long)]
     pub verify_cert: bool,
+
+    /// Accept a certificate that differs from the one the server showed before, and remember
+    /// it in its place. For a server that was installed again.
+    #[arg(long)]
+    pub accept_changed_cert: bool,
+
+    /// Check no certificate and remember none, for test servers that are replaced all the
+    /// time. Anyone in between can then read the password. `RDPDO_NO_CERT_CHECK=1` does the same.
+    #[arg(long)]
+    pub no_cert_check: bool,
 
     /// Fail unless the server's leaf certificate has this SHA-256 fingerprint (hex, with
     /// or without colons). The value `rdpsee cert` prints.
@@ -206,6 +216,8 @@ pub(crate) enum Command {
     Info,
     /// Print performance metrics as JSON.
     Perf,
+    /// Print which codecs painted what, and their decode times, as JSON.
+    CodecInfo,
     /// Capture a specific region to a file.
     Rcapture { region: String, path: String },
     /// Execute commands from a .rdpdo-script file.
@@ -214,6 +226,16 @@ pub(crate) enum Command {
     Play { path: String, speed: f64 },
     /// Convert between recording (.rdpdo) and script (.rdpdo-script) formats.
     Convert { input: String, output: String },
+    /// Offline comparison of the pictures a client decoded with the ones a server
+    /// captured.
+    ComparePictures {
+        source: String,
+        client: String,
+        source_index: Option<String>,
+        client_index: Option<String>,
+        trace: Option<String>,
+        tolerance: Option<u8>,
+    },
     /// Offline comparison of two images.
     Diff {
         image_a: String,
@@ -575,6 +597,9 @@ pub(crate) fn parse_commands(tokens: &[String]) -> Result<Vec<Command>> {
             "perf" => {
                 commands.push(Command::Perf);
             }
+            "codec-info" => {
+                commands.push(Command::CodecInfo);
+            }
             "rcapture" => {
                 let region = require_arg(tokens, &mut i, "rcapture (region)")?;
                 let path = require_arg(tokens, &mut i, "rcapture (path)")?;
@@ -593,6 +618,37 @@ pub(crate) fn parse_commands(tokens: &[String]) -> Result<Vec<Command>> {
                 let input = require_arg(tokens, &mut i, "convert (input)")?;
                 let output = require_arg(tokens, &mut i, "convert (output)")?;
                 commands.push(Command::Convert { input, output });
+            }
+            "compare-pictures" => {
+                let source = require_arg(tokens, &mut i, "compare-pictures (source recording)")?;
+                let client = require_arg(tokens, &mut i, "compare-pictures (client recording)")?;
+                let (mut source_index, mut client_index, mut trace, mut tolerance) =
+                    (None, None, None, None);
+                loop {
+                    if let Some(path) = peek_flag_value(tokens, &mut i, "--source-index") {
+                        source_index = Some(path);
+                    } else if let Some(path) = peek_flag_value(tokens, &mut i, "--client-index") {
+                        client_index = Some(path);
+                    } else if let Some(path) = peek_flag_value(tokens, &mut i, "--trace") {
+                        trace = Some(path);
+                    } else if let Some(value) = peek_flag_value(tokens, &mut i, "--tolerance") {
+                        tolerance = Some(value.parse::<u8>().map_err(|_| {
+                            anyhow::anyhow!(
+                                "compare-pictures: --tolerance takes a number from 0 to 255, not '{value}'"
+                            )
+                        })?);
+                    } else {
+                        break;
+                    }
+                }
+                commands.push(Command::ComparePictures {
+                    source,
+                    client,
+                    source_index,
+                    client_index,
+                    trace,
+                    tolerance,
+                });
             }
             "diff" => {
                 let image_a = require_arg(tokens, &mut i, "diff (image A)")?;
@@ -1043,10 +1099,12 @@ fn is_command_keyword(s: &str) -> bool {
             | "rexpect"
             | "info"
             | "perf"
+            | "codec-info"
             | "rcapture"
             | "run"
             | "play"
             | "convert"
+            | "compare-pictures"
             | "diff"
             | "accept-portal"
             | "unlock"

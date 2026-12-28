@@ -11,7 +11,7 @@ Run the `calibrate` command. It clicks a grid of known points, measures where
 each landed, and writes a correction profile:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass calibrate --output ~/.config/rdpdo/calibration/host.json
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD calibrate --output ~/.config/rdpdo/calibration/host.json
 ```
 
 Options:
@@ -30,7 +30,7 @@ file path, or `auto` to search `~/.config/rdpdo/calibration/` for a matching
 profile:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass --calibration auto \
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD --calibration auto \
   click 500,300 click center
 ```
 

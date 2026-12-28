@@ -11,7 +11,7 @@ The simplest check: fail unless non-silent audio arrives within a timeout. Use i
 after triggering something that should make a sound:
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass \
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD \
   expectclick /tmp/play-button.png \
   audio-assert-playing 5
 ```
@@ -24,7 +24,7 @@ the session stays silent.
 Record the RDPSND stream to a WAV file for an optional duration (seconds):
 
 ```bash
-rdpdo -s 192.168.1.10 -u user -p pass audio-capture /tmp/out.wav 10
+rdpdo -s 192.168.1.10 -u user -p env:RDP_PASSWORD audio-capture /tmp/out.wav 10
 ```
 
 ## Compare against a reference
@@ -33,7 +33,7 @@ Capture once as your reference, then in CI capture again and compare:
 
 ```bash
 # Reference (once)
-rdpdo -s host -u user -p pass audio-capture reference.wav 10
+rdpdo -s host -u user -p env:RDP_PASSWORD audio-capture reference.wav 10
 
 # Check (later) — compare two WAV files, offline
 rdpdo audio-verify captured.wav reference.wav 0.9
@@ -47,7 +47,7 @@ correlation; the optional tolerance (here `0.9`) sets how close they must be.
 Trigger playback, capture it, and verify in one chain:
 
 ```bash
-rdpdo -s host -u user -p pass \
+rdpdo -s host -u user -p env:RDP_PASSWORD \
   expectclick /tmp/play-button.png \
   audio-capture /tmp/captured.wav 10 \
   && rdpdo audio-verify /tmp/captured.wav reference.wav 0.9

@@ -14,7 +14,7 @@ played — something pixel-only tools cannot do.
 Trigger an action that should produce spoken feedback, then assert audio plays:
 
 ```bash
-rdpdo -s "$HOST" -u "$USER" -p "$PASSWORD" \
+rdpdo -s "$HOST" -u "$USER" -p env:PASSWORD \
   expectclick baselines/menu-item.png \
   audio-assert-playing 5
 ```
@@ -23,7 +23,7 @@ To check *what* was spoken, capture the audio and compare it against a reference
 recording of the expected announcement:
 
 ```bash
-rdpdo -s "$HOST" -u "$USER" -p "$PASSWORD" \
+rdpdo -s "$HOST" -u "$USER" -p env:PASSWORD \
   expectclick baselines/menu-item.png \
   audio-capture /tmp/spoken.wav 6
 rdpdo audio-verify /tmp/spoken.wav baselines/announcement.wav 0.85
@@ -35,7 +35,7 @@ Assert that a high-contrast or large-text theme renders as expected, using regio
 matching and pixel checks:
 
 ```bash
-rdpdo -s "$HOST" -u "$USER" -p "$PASSWORD" \
+rdpdo -s "$HOST" -u "$USER" -p env:PASSWORD \
   expect baselines/high-contrast-desktop.png 0.95 30 \
   assert-pixel 10,10 #000000 10
 ```
@@ -46,7 +46,7 @@ rdpdo -s "$HOST" -u "$USER" -p "$PASSWORD" \
 ## Verify notification sounds
 
 ```bash
-rdpdo -s "$HOST" -u "$USER" -p "$PASSWORD" \
+rdpdo -s "$HOST" -u "$USER" -p env:PASSWORD \
   expectclick baselines/trigger-notification.png \
   audio-assert-playing 3
 ```

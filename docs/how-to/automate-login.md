@@ -24,7 +24,7 @@ rdpdo -s 192.168.1.10 \
 Capture the reference image once, from a known-good logged-in session:
 
 ```bash
-rdpdo -s host -u user -p pass wait-still capture /tmp/desktop.png
+rdpdo -s host -u user -p env:RDP_PASSWORD wait-still capture /tmp/desktop.png
 ```
 
 ## Option B: the `login` command with a profile

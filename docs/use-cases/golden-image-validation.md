@@ -24,7 +24,7 @@ rdpdo -s "$VM_HOST" \
   boot-sequence provision.rdpdo-script
 
 # Assert the desktop and a key app launched correctly
-rdpdo -s "$VM_HOST" -u "$VM_USER" -p "$VM_PASSWORD" \
+rdpdo -s "$VM_HOST" -u "$VM_USER" -p env:VM_PASSWORD \
   --junit validation.xml --fail-capture evidence/ \
   mouse-hide \
   expect baselines/desktop.png 0.95 120 \

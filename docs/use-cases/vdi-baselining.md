@@ -15,7 +15,7 @@ frame and bandwidth metrics.
 `elapsed_ms`:
 
 ```bash
-rdpdo -s "$VDI_HOST" -u "$USER" -p "$PASSWORD" --json \
+rdpdo -s "$VDI_HOST" -u "$USER" -p env:PASSWORD --json \
   measure baselines/desktop.png 0.9 120 --label time-to-desktop
 ```
 
@@ -26,7 +26,7 @@ rdpdo -s "$VDI_HOST" -u "$USER" -p "$PASSWORD" --json \
 Chain measurements to baseline a whole login-to-app journey:
 
 ```bash
-rdpdo -s "$VDI_HOST" -u "$USER" -p "$PASSWORD" --json --junit timings.xml \
+rdpdo -s "$VDI_HOST" -u "$USER" -p env:PASSWORD --json --junit timings.xml \
   measure baselines/desktop.png 0.9 120 --label time-to-desktop \
   expectclick baselines/app-icon.png \
   measure baselines/app-window.png 0.9 60 --label time-to-app
@@ -38,7 +38,7 @@ rdpdo -s "$VDI_HOST" -u "$USER" -p "$PASSWORD" --json --junit timings.xml \
 percentiles for the session:
 
 ```bash
-rdpdo -s "$VDI_HOST" -u "$USER" -p "$PASSWORD" --json \
+rdpdo -s "$VDI_HOST" -u "$USER" -p env:PASSWORD --json \
   wait-still pause 5 perf
 ```
 
@@ -51,7 +51,7 @@ Run the same measurement across hosts and collect the JSON for trending:
 
 ```bash
 for host in $(cat vdi-hosts.txt); do
-  rdpdo -s "$host" -u "$USER" -p "$PASSWORD" --json \
+  rdpdo -s "$host" -u "$USER" -p env:PASSWORD --json \
     measure baselines/desktop.png 0.9 120 --label time-to-desktop
 done | jq -s '.' > vdi-baseline.json
 ```

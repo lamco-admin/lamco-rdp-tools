@@ -23,7 +23,7 @@ guest.
 rdpsee scan "$RDP_HOST" --ci --expect reachable,tls
 
 # Drive the app and assert it looks right
-rdpdo -s "$RDP_HOST" -u "$RDP_USER" -p "$RDP_PASSWORD" \
+rdpdo -s "$RDP_HOST" -u "$RDP_USER" -p env:RDP_PASSWORD \
   --junit results.xml --fail-capture artifacts/ \
   mouse-hide \
   waitfor baselines/app-loaded.png 0.9 60 \

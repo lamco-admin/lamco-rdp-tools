@@ -55,9 +55,19 @@ struct Cli {
     no_auth: bool,
 
     /// Fail unless the server's certificate chain verifies against the system trust
-    /// roots. Without this or --cert-sha256, no certificate is checked.
+    /// roots. Without an option, it has to be the one the server showed before.
     #[arg(long)]
     verify_cert: bool,
+
+    /// Accept a certificate that differs from the one the server showed before, and remember
+    /// it in its place. For a server that was installed again.
+    #[arg(long)]
+    accept_changed_cert: bool,
+
+    /// Check no certificate and remember none, for test servers that are replaced all the
+    /// time. Anyone in between can then read the password. `RDPDO_NO_CERT_CHECK=1` does the same.
+    #[arg(long)]
+    no_cert_check: bool,
 
     /// Fail unless the server's leaf certificate has this SHA-256 fingerprint (hex, with
     /// or without colons). The value `rdpsee cert` prints.
@@ -325,7 +335,12 @@ pub async fn run_cli() {
             std::process::exit(1);
         }
     }
-    match cert::CertPolicy::from_args(cli.verify_cert, cli.cert_sha256.as_deref()) {
+    match cert::CertPolicy::from_args(
+        cli.verify_cert,
+        cli.cert_sha256.as_deref(),
+        cli.accept_changed_cert,
+        cli.no_cert_check,
+    ) {
         Ok(policy) => cli.cert_policy = policy,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -493,7 +508,7 @@ async fn shot_server(cli: &Cli) -> Result<()> {
     info!(destination = %dest.addr_string(), "Capturing");
 
     let connect_result =
-        connection::connect_headless(&dest, connector_config, &cli.cert_policy).await?;
+        connection::connect_headless(&dest, connector_config, cli.cert_policy).await?;
     let mut session = HeadlessSession::from_connect_result(connect_result);
     session.set_server_addr(&cli.server);
 
@@ -541,7 +556,7 @@ async fn report_server(cli: &Cli) -> Result<()> {
     info!(destination = %dest.addr_string(), "Inspecting");
 
     let connect_result =
-        connection::connect_headless(&dest, connector_config, &cli.cert_policy).await?;
+        connection::connect_headless(&dest, connector_config, cli.cert_policy).await?;
     let mut session = HeadlessSession::from_connect_result(connect_result);
     session.set_server_addr(&cli.server);
     let _ = session.wait_for_frame(Duration::from_secs(2)).await?;

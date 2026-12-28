@@ -13,7 +13,10 @@ use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::{self as connector, ConnectionResult, Credentials, DesktopSize};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder};
+use ironrdp_egfx::decode::{
+    DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder,
+    Yuv420Frame,
+};
 use ironrdp_pdu::{
     mcs::decode_send_data_indication,
     nego::{ConnectionConfirm, SecurityProtocol},
@@ -56,6 +59,7 @@ pub(crate) struct ConnectResult {
     pub egfx_negotiated: Arc<AtomicBool>,
     pub egfx_caps: Arc<Mutex<Option<String>>>,
     pub egfx_frame_count: Arc<AtomicU64>,
+    pub gfx_trace: Arc<Mutex<crate::gfx_trace::GfxTrace>>,
     pub clipboard_state: Arc<Mutex<ClipboardState>>,
     pub audio_state: Arc<Mutex<AudioState>>,
     pub observed: ObservedCapabilities,
@@ -311,6 +315,10 @@ impl From<&Destination> for ironrdp_connector::ServerName {
 }
 
 /// Build a `connector::Config` from the given parameters.
+#[expect(
+    deprecated,
+    reason = "Config::enable_audio_playback is still a field of the struct, and audio_playback_mode beside it decides"
+)]
 pub(crate) fn build_connector_config(
     username: Option<&str>,
     password: Option<&str>,
@@ -364,6 +372,9 @@ pub(crate) fn build_connector_config(
             color_depth: 32,
             lossy_compression: true,
             codecs: client_codecs_capabilities(&[]).expect("default codecs"),
+            // rdpdo paints what the graphics pipeline and the bitmap updates carry, and
+            // has no renderer for drawing orders.
+            drawing_orders: false,
         }),
         client_build: 0,
         client_name: hostname(),
@@ -374,6 +385,13 @@ pub(crate) fn build_connector_config(
         enable_server_pointer: true,
         autologon: no_auth,
         enable_audio_playback: true,
+        // Connector 0.13 and 0.14 made these settings. They send what 0.12 sent: Audio
+        // played on the client through one device, the time zone rules of
+        // `timezone_info`, and RDP 5+ in the core data.
+        audio_playback_mode: Some(connector::AudioPlaybackMode::Client),
+        redirect_multiple_audio_devices: false,
+        dynamic_time_zone: None,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
         enable_audio_capture: false,
         request_data: None,
         pointer_software_rendering: false,
@@ -443,7 +461,7 @@ fn build_connector(
 pub(crate) async fn connect_headless(
     dest: &Destination,
     connector_config: connector::Config,
-    cert_policy: &CertPolicy,
+    cert_policy: CertPolicy,
 ) -> Result<ConnectResult> {
     let addr = dest.addr_string();
 
@@ -471,11 +489,18 @@ pub(crate) async fn connect_headless(
     // The handler advertises AVC420 only when this loads.
     let h264_decoder = load_h264_decoder();
     let gfx_handler = HeadlessGfxHandler::new(width, height, h264_decoder.is_some());
+    let h264_decoder = h264_decoder.map(|decoder| {
+        Box::new(TimedH264Decoder {
+            decoder,
+            clock: gfx_handler.decoder_clock(),
+        }) as Box<dyn H264Decoder>
+    });
     let egfx_framebuffer = gfx_handler.framebuffer();
     let egfx_has_content = gfx_handler.has_content();
     let egfx_negotiated = gfx_handler.negotiated();
     let egfx_caps = gfx_handler.egfx_caps();
     let egfx_frame_count = gfx_handler.frame_counter();
+    let gfx_trace = gfx_handler.trace();
 
     let (mut connector, clipboard_state, audio_state) =
         build_connector(connector_config, client_addr, gfx_handler, h264_decoder);
@@ -501,8 +526,9 @@ pub(crate) async fn connect_headless(
     // Phase 2: TLS upgrade
     debug!("TLS upgrade");
     let (initial_stream, leftover) = framed.into_inner();
+    let known = crate::known_certs::KnownCertificates::of_user();
     let (tls_stream, tls_cert) =
-        crate::cert::upgrade_checked(initial_stream, &dest.name, cert_policy).await?;
+        crate::cert::upgrade_checked(initial_stream, dest, cert_policy, known.as_ref()).await?;
 
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
 
@@ -556,6 +582,7 @@ pub(crate) async fn connect_headless(
         egfx_negotiated,
         egfx_caps,
         egfx_frame_count,
+        gfx_trace,
         clipboard_state,
         audio_state,
         observed,
@@ -761,33 +788,34 @@ impl Bt709H264Decoder {
     }
 }
 
-impl H264Decoder for Bt709H264Decoder {
-    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
-        // Split AVC-format NAL units and decode each individually.
-        // OpenH264 may need separate calls: SPS/PPS configure the decoder
-        // (returning None), then the IDR/P-slice produces a picture.
-        // Detect format: Annex-B (start codes 0x00000001) vs AVC (4-byte
-        // length prefixes). Our lamco-qemu-rdp server sends Annex-B per
-        // MS-RDPEGFX 2.2.4.4, but other servers may send AVC format.
+impl Bt709H264Decoder {
+    /// The picture `data` carries. Servers send Annex B (start codes) or AVC
+    /// format (4-byte length prefixes), and `OpenH264` reads only Annex B. The
+    /// picture is the one for this call's data, which AVC444 relies on: it
+    /// pairs each view with the sub-stream it passed in.
+    fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<openh264::decoder::DecodedYUV<'_>> {
         let is_annex_b = data.len() >= 4
             && data[0] == 0x00
             && data[1] == 0x00
             && (data[2] == 0x01 || (data[2] == 0x00 && data.len() >= 5 && data[3] == 0x01));
 
         if is_annex_b {
-            // Already Annex-B — feed directly to OpenH264
             self.annex_b_buf.clear();
             self.annex_b_buf.extend_from_slice(data);
         } else {
-            // AVC format — convert to Annex-B
             self.avc_to_annex_b(data);
         }
 
-        let yuv = self
-            .decoder
+        self.decoder
             .decode(&self.annex_b_buf)
             .map_err(|e| DecoderError::new("OpenH264 decode failed", e))?
-            .ok_or_else(|| DecoderError::msg("OpenH264 returned no picture"))?;
+            .ok_or_else(|| DecoderError::msg("OpenH264 returned no picture"))
+    }
+}
+
+impl H264Decoder for Bt709H264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let yuv = self.decode_picture(data)?;
 
         let (width, height) = openh264::formats::YUVSource::dimensions(&yuv);
         let (y_stride, u_stride, v_stride) = openh264::formats::YUVSource::strides(&yuv);
@@ -836,10 +864,111 @@ impl H264Decoder for Bt709H264Decoder {
         Ok(DecodedFrame::new(rgba, w32, h32))
     }
 
+    /// The planes as decoded, for ironrdp-egfx to convert with MS-RDPEGFX
+    /// 3.3.8.3.1's matrix and, for AVC444 and `AVC444v2`, to recombine the two
+    /// views of a frame into 4:4:4.
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let yuv = self.decode_picture(data)?;
+
+        let (width, height) = openh264::formats::YUVSource::dimensions(&yuv);
+        let (y_stride, u_stride, v_stride) = openh264::formats::YUVSource::strides(&yuv);
+        let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
+            return Err(DecoderError::msg(
+                "OpenH264 picture dimensions exceed 65535",
+            ));
+        };
+        if u_stride != v_stride {
+            return Err(DecoderError::msg(
+                "OpenH264 chroma planes have different strides",
+            ));
+        }
+        Yuv420Frame::new(
+            width,
+            height,
+            yuv.y().to_vec(),
+            y_stride,
+            yuv.u().to_vec(),
+            yuv.v().to_vec(),
+            u_stride,
+        )
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
     fn reset(&mut self) {
         // OpenH264 handles SPS/PPS reset transparently on next I-frame.
         // In libloading mode we don't have the library path to recreate,
         // so reusing the existing decoder state is correct.
+    }
+}
+
+/// Adds the time each decode takes to a clock the graphics handler reads, so a
+/// picture's region can carry the time its decoder spent.
+///
+/// Every method of the trait is forwarded. One left to its default would answer for
+/// this wrapper and not for the decoder inside it.
+struct TimedH264Decoder {
+    decoder: Box<dyn H264Decoder>,
+    clock: crate::gfx_trace::DecoderClock,
+}
+
+impl H264Decoder for TimedH264Decoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let started = std::time::Instant::now();
+        let decoded = self.decoder.decode(data);
+        self.clock.add(started.elapsed());
+        decoded
+    }
+
+    fn submit(&mut self, data: &[u8]) -> DecoderResult<DecodeStatus> {
+        let started = std::time::Instant::now();
+        let status = self.decoder.submit(data);
+        self.clock.add(started.elapsed());
+        status
+    }
+
+    fn poll_decoded(&mut self) -> Option<DecoderResult<DecodedPicture>> {
+        self.decoder.poll_decoded()
+    }
+
+    fn flush(&mut self) {
+        self.decoder.flush();
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let started = std::time::Instant::now();
+        let decoded = self.decoder.decode_yuv420(data);
+        self.clock.add(started.elapsed());
+        decoded
+    }
+
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        let started = std::time::Instant::now();
+        let decoded = self.decoder.decode_yuv420_into(data, out);
+        self.clock.add(started.elapsed());
+        decoded
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        self.decoder.supports_yuv420()
+    }
+
+    fn submit_returns_yuv420(&self) -> bool {
+        self.decoder.submit_returns_yuv420()
+    }
+
+    fn wait_until_ready(&mut self) -> bool {
+        self.decoder.wait_until_ready()
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+
+    fn discard_pending(&mut self) {
+        self.decoder.discard_pending();
     }
 }
 
