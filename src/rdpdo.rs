@@ -533,8 +533,9 @@ fn format_command_name(cmd: &Command, idx: usize) -> String {
     format!("[{idx}] {base}")
 }
 
+/// The start of `s`, at most `max` bytes long and without a part of a character.
 fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max { s } else { &s[..max] }
+    &s[..s.floor_char_boundary(max)]
 }
 
 /// How long a command that reads the framebuffer waits for the first screen content, or
@@ -3162,6 +3163,19 @@ mod tests {
             }
         }
         img
+    }
+
+    // oracle: regression rdpdo 1.7.0, which panicked when byte 30 was inside a character
+    #[test]
+    fn a_label_is_not_cut_inside_a_character() {
+        let text = "zy @{}~ ß€éñ Яд 界 😀";
+        assert!(!text.is_char_boundary(30));
+        assert_eq!(truncate(text, 30), text.trim_end_matches('😀'));
+        for max in 0..=text.len() + 1 {
+            let cut = truncate(text, max);
+            assert!(cut.len() <= max && text.starts_with(cut));
+        }
+        assert_eq!(truncate(text, text.len()), text);
     }
 
     // oracle: regression rdpdo 1.3.0 run, whose chain exited 0 after a soft command failed

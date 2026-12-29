@@ -7,6 +7,18 @@ both binaries (`rdpsee`, `rdpdo`) ship together.
 
 ## [Unreleased]
 
+## [1.7.1] (2026-12-29)
+
+This release fixes a crash in `rdpdo`.
+
+### Fixed
+
+- `rdpdo` no longer crashes on a text of more than 30 bytes, such as one for `type`, when its 30th byte is inside an accented letter, an emoji or another character of several bytes.
+
+### Changed
+
+- The libraries are updated to their latest compatible versions.
+
 ## [1.7.0] (2026-12-28)
 
 This release closes a gap in how the tools check a server's certificate, and checks it by default. It also decodes full-color H.264 and can measure, frame by frame, how close the decoded picture is to what the server sent.
